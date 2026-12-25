@@ -4,6 +4,7 @@ Cada elemento tiene un lugar fijo: la vista previa reserva su espacio antes de
 cargar y el estado (progreso, listo, error) vive en una franja fija abajo, así
 nada se mueve debajo del cursor.
 """
+import html
 import os
 import threading
 
@@ -31,6 +32,7 @@ from ..thumbnails import fetch_thumbnail_bytes
 from ..urls import find_url_in_text, is_http_url, looks_like_supported_url
 from ..utils import format_duration
 from .widgets import ElidedLabel, repolish
+from .win_integration import reveal_file_in_explorer
 
 THUMB_W, THUMB_H = 128, 72
 
@@ -97,6 +99,7 @@ class SimpleView(QWidget):
     request_open_folders = Signal()
     request_start = Signal(str, str)  # url, preset
     request_cancel = Signal()
+    error_dismissed = Signal()
     _thumbnail_loaded = Signal(QImage, int)
 
     def __init__(self, parent=None):
@@ -119,6 +122,9 @@ class SimpleView(QWidget):
         self._idle_reset.setSingleShot(True)
         self._idle_reset.timeout.connect(self._restore_idle_text)
         self._folder_text = ""
+        self._last_dirs = {}
+        self._subs_note = ""
+        self._destroyed = False
         self._thumbnail_loaded.connect(self._on_thumbnail_loaded)
         self._build_ui()
 
@@ -332,12 +338,13 @@ class SimpleView(QWidget):
         close.setObjectName("RowAction")
         close.setText("✕")
         close.setToolTip("Cerrar aviso")
-        close.clicked.connect(self._show_idle)
+        close.clicked.connect(self._dismiss_error)
         el.addWidget(close)
         self.pages.addWidget(err)
         self._error_action = None
 
-        QShortcut(QKeySequence.StandardKey.Paste, self, self._do_paste)
+        paste_sc = QShortcut(QKeySequence.StandardKey.Paste, self, self._do_paste)
+        paste_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._set_preview_state("empty")
 
     # ---------- API pública ----------
@@ -409,20 +416,38 @@ class SimpleView(QWidget):
         self._idle_reset.start(4000)
 
     def update_folder_hint(self, dirs: dict):
-        video = short_folder(dirs.get(PRESET_MAX, ""), 1)
-        music = short_folder(dirs.get(PRESET_MP3, ""), 1)
-        self._folder_text = f"Videos en <b>{video}</b> · Música en <b>{music}</b>"
+        self._last_dirs = dict(dirs)
+        self._rebuild_folder_hint()
+
+    def set_subs_hint(self, note: str):
+        self._subs_note = note or ""
+        if self._last_dirs:
+            self._rebuild_folder_hint()
+
+    def _rebuild_folder_hint(self):
+        video = html.escape(short_folder(self._last_dirs.get(PRESET_MAX, ""), 1))
+        music = html.escape(short_folder(self._last_dirs.get(PRESET_MP3, ""), 1))
+        text = f"Videos en <b>{video}</b> · Música en <b>{music}</b>"
+        if self._subs_note:
+            text += f" · <b>{html.escape(self._subs_note)}</b>"
+        self._folder_text = text
         self.idle_text.setToolTip(
-            f"Video: {dirs.get(PRESET_MAX, '')}\nSolo audio: {dirs.get(PRESET_MP3, '')}"
+            f"Video: {self._last_dirs.get(PRESET_MAX, '')}\nSolo audio: {self._last_dirs.get(PRESET_MP3, '')}"
         )
         self._restore_idle_text()
+
+    def shutdown(self):
+        self._destroyed = True
+        self._token += 1
+        self._fetch_timer.stop()
+        self._idle_reset.stop()
 
     def set_url(self, url: str):
         self.url_edit.setText(url)
         self.url_edit.setFocus()
 
     def maybe_autopaste_clipboard(self):
-        if self._is_busy or self.url_edit.text().strip():
+        if self._destroyed or not self.isVisible() or self._is_busy or self.url_edit.text().strip():
             return
         clip = QGuiApplication.clipboard()
         if clip is None:
@@ -481,6 +506,10 @@ class SimpleView(QWidget):
     def _show_idle(self):
         self.pages.setCurrentIndex(1 if self._is_busy else 0)
 
+    def _dismiss_error(self):
+        self._show_idle()
+        self.error_dismissed.emit()
+
     def _restore_idle_text(self):
         self.idle_text.setText(self._folder_text)
 
@@ -515,14 +544,19 @@ class SimpleView(QWidget):
 
         def _fetch():
             for url in urls_copy:
-                if token != self._token:
+                if self._destroyed or token != self._token:
                     return
                 try:
                     img = image_from_bytes(fetch_thumbnail_bytes(url))
                 except Exception:
                     continue
                 if img is not None:
-                    self._thumbnail_loaded.emit(img, token)
+                    if self._destroyed or token != self._token:
+                        return
+                    try:
+                        self._thumbnail_loaded.emit(img, token)
+                    except RuntimeError:
+                        pass
                     return
 
         threading.Thread(target=_fetch, daemon=True).start()
@@ -564,6 +598,8 @@ class SimpleView(QWidget):
 
     def _open_result_folder(self):
         if not self._last_result_path:
+            return
+        if reveal_file_in_explorer(self._last_result_path):
             return
         folder = os.path.dirname(self._last_result_path)
         if folder and os.path.isdir(folder):

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from ..config import preset_label
 from ..history import clear_history, load_history
+from .win_integration import reveal_file_in_explorer
 
 
 class HistoryDialog(QDialog):
@@ -124,8 +125,13 @@ class HistoryDialog(QDialog):
 
     def _open_folder(self):
         e = self._current()
-        if e and os.path.isdir(os.path.dirname(e["path"])):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(e["path"])))
+        if not e:
+            return
+        if reveal_file_in_explorer(e["path"]):
+            return
+        folder = os.path.dirname(e["path"])
+        if folder and os.path.isdir(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _clear(self):
         clear_history(self.settings)

@@ -38,7 +38,7 @@ from ..errors import (
     ACTION_WAIT,
     explain,
 )
-from ..ffmpeg_core import detect_hw_encoder, encoder_label, ffmpeg_version
+from ..ffmpeg_core import detect_hw_encoder, encoder_label, ffmpeg_version, reset_hw_cache
 from ..history import add_history
 from ..jobs import Job
 from ..logs import append_log_file, ensure_log_path
@@ -108,6 +108,8 @@ class MainWindow(QMainWindow):
         # en marcha y Qt aborta la app.
         self._retiring = set()
         self._ffmpeg_task = None
+        self._update_task = None
+        self._shown_once = False
         self._hw_label = ""
         self._wait_retry = QTimer(self)
         self._wait_retry.setSingleShot(True)
@@ -127,6 +129,8 @@ class MainWindow(QMainWindow):
             self.tray = QSystemTrayIcon(self)
             self.tray.setIcon(self.windowIcon())
             self.tray.setToolTip("VibeLoader")
+            self.tray.activated.connect(self._on_tray_activated)
+            self.tray.messageClicked.connect(self._bring_to_front)
 
         # Vistas
         self.simple_view = SimpleView(self)
@@ -164,7 +168,9 @@ class MainWindow(QMainWindow):
         sv.request_open_folders.connect(self._open_folders_dialog)
         sv.request_start.connect(self._start_from_simple)
         sv.request_cancel.connect(self._cancel_all)
+        sv.error_dismissed.connect(self._cancel_wait_retry)
         sv.request_fetch_metadata.connect(self._forward_metadata_request)
+        self.banner.close_btn.clicked.connect(self._cancel_wait_retry)
         av.request_open_folders.connect(self._open_folders_dialog)
         av.request_start.connect(self._start_from_advanced)
         av.request_job_action.connect(self._on_job_action)
@@ -215,9 +221,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._first_run_setup)
         else:
             QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
-
-        if not self._restore_pending_retry():
-            QTimer.singleShot(300, self.simple_view.maybe_autopaste_clipboard)
+            if not self._restore_pending_retry():
+                QTimer.singleShot(300, self.simple_view.maybe_autopaste_clipboard)
 
     # ---------- Menú ⋯ ----------
     def _build_menu(self) -> QMenu:
@@ -290,21 +295,33 @@ class MainWindow(QMainWindow):
     def showEvent(self, e):
         super().showEvent(e)
         self._style_title_bar()
-        QTimer.singleShot(0, lambda: self._current_view().url_edit.setFocus())
+        if not self._shown_once:
+            self._shown_once = True
+            QTimer.singleShot(0, lambda: self._current_view().url_edit.setFocus())
 
     def changeEvent(self, e):
         super().changeEvent(e)
-        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and not self._job_running:
-            self.taskbar.set_state(int(self.winId()), TBPF_NOPROGRESS)
+        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            if not self._job_running:
+                self.taskbar.set_state(int(self.winId()), TBPF_NOPROGRESS)
+            if self.tray and self.tray.isVisible():
+                self.tray.hide()
 
     # ---------- Navegación ----------
+    def _sync_url_to(self, src_view, dst_view):
+        src_url = src_view.url_edit.text().strip()
+        if src_url and not dst_view.url_edit.text().strip():
+            dst_view.url_edit.setText(src_url)
+
     def _show_simple(self):
+        self._sync_url_to(self.advanced_view, self.simple_view)
         self.stack.setCurrentWidget(self.simple_view)
         self.simple_view.url_edit.setFocus()
         self.header.modes.set_index(0)
         self.settings.setValue("last_view", "simple")
 
     def _show_advanced(self):
+        self._sync_url_to(self.simple_view, self.advanced_view)
         self.stack.setCurrentWidget(self.advanced_view)
         self.advanced_view.url_edit.setFocus()
         self.header.modes.set_index(1)
@@ -314,8 +331,22 @@ class MainWindow(QMainWindow):
         return self.stack.currentWidget()
 
     def _on_app_state_changed(self, state):
-        if state == Qt.ApplicationState.ApplicationActive:
+        if state == Qt.ApplicationState.ApplicationActive and self._current_view() is self.simple_view:
             QTimer.singleShot(150, self.simple_view.maybe_autopaste_clipboard)
+
+    def _on_tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._bring_to_front()
+
+    def _bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self.tray and self.tray.isVisible():
+            self.tray.hide()
 
     def _open_history(self):
         dlg = HistoryDialog(self, self.settings)
@@ -326,6 +357,7 @@ class MainWindow(QMainWindow):
     def _on_options_changed(self):
         self.advanced_view.save_options(self.settings)
         self._meta.cookies_browser = self.advanced_view.job_options().cookies_browser
+        self.simple_view.set_subs_hint(self.advanced_view.subs_summary())
 
     # ---------- Carpetas ----------
     def _first_run_setup(self):
@@ -335,6 +367,8 @@ class MainWindow(QMainWindow):
         save_default_dirs_to_settings(self.settings, self.default_dirs)
         self._refresh_dirs_in_views()
         QApplication.instance().applicationStateChanged.connect(self._on_app_state_changed)
+        if not self._restore_pending_retry():
+            QTimer.singleShot(300, self.simple_view.maybe_autopaste_clipboard)
 
     def _open_folders_dialog(self):
         dlg = DefaultFoldersConfigDialog(self, dict(self.default_dirs), first_run=False)
@@ -374,9 +408,11 @@ class MainWindow(QMainWindow):
         self._enqueue(job)
 
     def _enqueue(self, job: Job):
-        self._wait_retry.stop()
+        self._cancel_wait_retry()
+        if self.banner.isVisible() and self.banner.property("kind") == "error":
+            self.banner.hide()
         if not ffmpeg_available():
-            self.simple_view.show_error(
+            self._show_action_error(
                 "Falta ffmpeg, el componente que une y convierte los videos.",
                 "Instalar ffmpeg",
                 self._install_ffmpeg,
@@ -411,6 +447,7 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(job.result_path))
 
     def _clear_finished(self):
+        self._cancel_wait_retry()
         self._jobs = [j for j in self._jobs if j.status not in FINISHED_STATES]
         self._refresh_queue_ui()
 
@@ -471,6 +508,7 @@ class MainWindow(QMainWindow):
 
     def _cancel_all(self):
         """Cancela la descarga actual y vacía la cola."""
+        self._cancel_wait_retry()
         if self._queue:
             self._log_to_advanced(f"🗑️ Se quitan {len(self._queue)} trabajos de la cola.")
             ids = {j.id for j in self._queue}
@@ -569,15 +607,30 @@ class MainWindow(QMainWindow):
             self.tray.showMessage("VibeLoader", text, icon, 5000)
 
     # ---------- Errores con acción ----------
+    def _cancel_wait_retry(self):
+        self._wait_retry.stop()
+        self._wait_job = None
+
+    def _show_action_error(self, text: str, button_text: str | None = None, action=None, note: str = ""):
+        self.simple_view.show_error(text, button_text, action, note=note)
+        if self._current_view() is self.advanced_view:
+            banner_text = f"{text} {note}".strip() if note else text
+
+            def _run_action():
+                self.banner.hide()
+                action()
+
+            wrapped = _run_action if (button_text and action) else None
+            self.banner.show_message(banner_text, kind="error", button=button_text, action=wrapped)
+
     def _present_error(self, job: Job, msg: str, total: int = 1):
         text, action = explain(msg)
         if total > 1:
             text = f"Fallaron las {total} descargas. {text}"
-        sv = self.simple_view
         if action == ACTION_COOKIES:
             current = job.options.cookies_browser
             if current:
-                sv.show_error(
+                self._show_action_error(
                     text,
                     "Reintentar",
                     lambda: self._retry(job),
@@ -588,24 +641,30 @@ class MainWindow(QMainWindow):
                 browser = detect_cookie_browser()
                 name = browser_display_name(browser)
                 note = "" if browser == "firefox" else f"Cierra {name} antes de seguir."
-                sv.show_error(text, f"Usar mi sesión de {name}", lambda: self._retry_with_cookies(job, browser), note=note)
+                self._show_action_error(
+                    text, f"Usar mi sesión de {name}", lambda: self._retry_with_cookies(job, browser), note=note
+                )
         elif action == ACTION_UPDATE:
-            sv.show_error(text, "Actualizar y reintentar", lambda: self._update_ytdlp(manual=True, retry_job=job))
+            self._show_action_error(
+                text, "Actualizar y reintentar", lambda: self._update_ytdlp(manual=True, retry_job=job)
+            )
         elif action == ACTION_WAIT:
             self._wait_job = job
             self._wait_retry.start(WAIT_RETRY_MS)
-            sv.show_error(text, "Reintentar ahora", lambda: self._retry(job), note="Reintentamos solos en 2 minutos.")
+            self._show_action_error(
+                text, "Reintentar ahora", lambda: self._retry(job), note="Reintentamos solos en 2 minutos."
+            )
         elif action == ACTION_FFMPEG:
-            sv.show_error(text, "Instalar ffmpeg", self._install_ffmpeg)
+            self._show_action_error(text, "Instalar ffmpeg", self._install_ffmpeg)
         elif action == ACTION_FOLDER:
-            sv.show_error(text, "Elegir carpeta", self._open_folders_dialog)
+            self._show_action_error(text, "Elegir carpeta", self._open_folders_dialog)
         elif action:
-            sv.show_error(text, "Reintentar", lambda: self._retry(job))
+            self._show_action_error(text, "Reintentar", lambda: self._retry(job))
         else:
-            sv.show_error(text)
+            self._show_action_error(text)
 
     def _retry(self, job: Job, options=None):
-        self._wait_retry.stop()
+        self._cancel_wait_retry()
         self._jobs = [j for j in self._jobs if j.id != job.id]
         self._enqueue(
             Job(
@@ -642,7 +701,7 @@ class MainWindow(QMainWindow):
             self.banner.hide()
             entries = data.get("entries") or []
             if not entries:
-                self.simple_view.show_error("No pudimos leer los videos de esta lista.")
+                self._show_action_error("No pudimos leer los videos de esta lista.")
             else:
                 self._choose_from_playlist(job, data.get("title") or "", entries)
             if self._pending_playlists:
@@ -657,6 +716,8 @@ class MainWindow(QMainWindow):
     def _choose_from_playlist(self, job: Job, title: str, entries: list):
         dlg = PlaylistDialog(self, title, entries, ADVANCED_PRESETS, job.preset)
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            self._jobs = [j for j in self._jobs if j.id != job.id]
+            self._refresh_queue_ui()
             return
         preset = dlg.preset()
         folder = self._folder_for_preset(preset) if job.from_simple else job.folder
@@ -731,10 +792,10 @@ class MainWindow(QMainWindow):
             return
 
         def work(task):
-            task.log.emit("⬇️ Descargando ffmpeg…")
+            task.emit_log("⬇️ Descargando ffmpeg…")
             return updater.install_ffmpeg(
                 local_ffmpeg_dir(),
-                progress=lambda d, t: task.progress.emit(d, t),
+                progress=task.emit_progress,
                 is_cancelled=task.cancel_event.is_set,
             )
 
@@ -759,6 +820,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(6000, self.banner.hide)
             self.simple_view.clear_status()
             self._refresh_tools_status()
+            reset_hw_cache()
             self._detect_hw_encoder()
 
         def on_failed(msg):
@@ -777,21 +839,25 @@ class MainWindow(QMainWindow):
 
     # ---------- yt-dlp ----------
     def _update_ytdlp(self, manual: bool, retry_job: Job | None = None):
+        if self._update_task is not None:
+            if manual:
+                self.banner.show_message("Ya se está buscando una actualización del motor de descargas…")
+            return
         if manual:
             self._log_to_advanced("🔄 Buscando actualización de yt-dlp…")
             self.banner.show_message("Buscando una versión nueva del motor de descargas…", closable=False)
 
         def work(task):
-            log = task.log.emit if manual else append_log_file
+            log = task.emit_log if manual else append_log_file
             if is_frozen():
                 return updater.install_latest_ytdlp(ytdlp_version(), logger=log)
-            updater.pip_update_ytdlp(logger=log)
-            return "pip"
+            return updater.pip_update_ytdlp(ytdlp_version(), logger=log)
 
         def on_done(result):
+            self._update_task = None
             self.settings.setValue("ytdlp_last_check", time.time())
             if result:
-                version = "" if result == "pip" else f" (yt-dlp {result})"
+                version = f" (yt-dlp {result})"
                 self._log_to_advanced(f"✅ yt-dlp{version} listo. Se usará al reiniciar VibeLoader.")
                 if retry_job is not None:
                     self._remember_retry(retry_job)
@@ -809,7 +875,7 @@ class MainWindow(QMainWindow):
                     )
             elif retry_job is not None:
                 self.banner.hide()
-                self.simple_view.show_error(
+                self._show_action_error(
                     "El motor de descargas ya está al día. El sitio puede haber cambiado; prueba más tarde.",
                     "Reintentar",
                     lambda: self._retry(retry_job),
@@ -819,6 +885,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(5000, self.banner.hide)
 
         def on_failed(msg):
+            self._update_task = None
             self._log_to_advanced("⚠️ No se pudo actualizar yt-dlp: " + msg)
             if manual:
                 self.banner.show_message(
@@ -828,7 +895,7 @@ class MainWindow(QMainWindow):
                     action=lambda: self._update_ytdlp(manual=True, retry_job=retry_job),
                 )
 
-        self._run_task(work, "actualización de yt-dlp", on_done, on_failed)
+        self._update_task = self._run_task(work, "actualización de yt-dlp", on_done, on_failed)
 
     def _remember_retry(self, job: Job):
         self.settings.setValue("pending_retry_url", job.url)
@@ -853,21 +920,29 @@ class MainWindow(QMainWindow):
         return True
 
     def _restart_app(self):
-        if self._job_running:
-            self.banner.show_message("Espera a que termine la descarga en curso para reiniciar.")
+        if self._job_running or self._ffmpeg_task is not None or self._update_task is not None:
+            self.banner.show_message("Espera a que termine la tarea en curso para reiniciar.")
             return
-        args = sys.argv[1:] if is_frozen() else sys.argv
+        self.settings.sync()
+        args = sys.argv[1:] if is_frozen() else [os.path.abspath(sys.argv[0]), *sys.argv[1:]]
         if QProcess.startDetached(sys.executable, args)[0]:
             self.close()
 
     # ---------- Cierre ----------
     def closeEvent(self, e):
+        busy_parts = []
         if self._job_running:
             pendientes = f" y {len(self._queue)} en cola" if self._queue else ""
+            busy_parts.append(f"una descarga en curso{pendientes}")
+        if self._ffmpeg_task is not None:
+            busy_parts.append("la instalación de ffmpeg")
+        if self._update_task is not None:
+            busy_parts.append("una actualización del motor de descargas")
+        if busy_parts:
             r = QMessageBox.question(
                 self,
-                "Descarga en curso",
-                f"Hay una descarga en curso{pendientes}. ¿Cancelar y salir?",
+                "Tarea en curso",
+                f"Hay {' y '.join(busy_parts)}. ¿Cancelar y salir?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -875,8 +950,20 @@ class MainWindow(QMainWindow):
                 e.ignore()
                 return
             self._cancel_all()
+            if self._ffmpeg_task is not None:
+                self._ffmpeg_task.cancel_event.set()
+        self._cancel_wait_retry()
+        self.simple_view.shutdown()
+        if self.tray and self.tray.isVisible():
+            self.tray.hide()
         self.settings.setValue("window_geometry", self.saveGeometry())
+        self.settings.sync()
         self.taskbar.set_state(int(self.winId()), TBPF_NOPROGRESS)
+        self.taskbar.close()
+        if self._ffmpeg_task is not None:
+            self._ffmpeg_task.join(timeout=2.0)
+        if self._update_task is not None:
+            self._update_task.join(timeout=2.0)
         stopped = self._stop_thread(self.thread, 15000) if self._job_running else True
         for thread, _worker in list(self._retiring):
             stopped = self._stop_thread(thread, 3000) and stopped

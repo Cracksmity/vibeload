@@ -4,10 +4,23 @@ Todo es opcional: fuera de Windows, o si una llamada falla, no hace nada.
 Qt 6 ya no trae QtWinExtras, así que ITaskbarList3 se usa por COM con ctypes.
 """
 import ctypes
+import os
+import subprocess
 import sys
 from ctypes import wintypes
 
 IS_WINDOWS = sys.platform == "win32"
+
+
+def reveal_file_in_explorer(path: str) -> bool:
+    """En Windows abre el Explorador con el archivo exacto seleccionado."""
+    if not IS_WINDOWS or not path or not os.path.isfile(path):
+        return False
+    try:
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        return True
+    except OSError:
+        return False
 
 # DwmSetWindowAttribute
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -26,7 +39,7 @@ def style_title_bar(hwnd: int, dark: bool, caption: str | None = None, text: str
     if not IS_WINDOWS or not hwnd:
         return
     try:
-        dwm = ctypes.windll.dwmapi
+        dwm = ctypes.WinDLL("dwmapi")
         set_attr = dwm.DwmSetWindowAttribute
         set_attr.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
         val = wintypes.BOOL(1 if dark else 0)
@@ -57,15 +70,14 @@ TBPF_NOPROGRESS = 0
 TBPF_INDETERMINATE = 1
 TBPF_NORMAL = 2
 TBPF_ERROR = 4
-TBPF_PAUSED = 8
 
 
 class TaskbarProgress:
     """Barra de progreso en el botón de la barra de tareas (ITaskbarList3)."""
 
-    # Índices en la vtable: IUnknown (0-2), ITaskbarList (3-7), ITaskbarList2 (8),
-    # ITaskbarList3: SetProgressValue (9), SetProgressState (10).
-    _HRINIT, _SET_VALUE, _SET_STATE = 3, 9, 10
+    # Índices en la vtable: IUnknown (0-2: QI, AddRef, Release), ITaskbarList (3-7),
+    # ITaskbarList2 (8), ITaskbarList3: SetProgressValue (9), SetProgressState (10).
+    _RELEASE, _HRINIT, _SET_VALUE, _SET_STATE = 2, 3, 9, 10
 
     def __init__(self):
         self._ptr = None
@@ -111,3 +123,18 @@ class TaskbarProgress:
             self._call(self._SET_VALUE, ctypes.HRESULT, wintypes.HWND(hwnd), ctypes.c_ulonglong(done), ctypes.c_ulonglong(total))
         except Exception:
             pass
+
+    def close(self):
+        """Libera la interfaz COM ITaskbarList3."""
+        ptr, self._ptr = self._ptr, None
+        if not ptr:
+            return
+        try:
+            vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[self._RELEASE])
+            release(ptr)
+        except Exception:
+            pass
+
+    def __del__(self):
+        self.close()

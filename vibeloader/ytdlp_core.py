@@ -1,6 +1,8 @@
 """Todo lo que habla con yt-dlp: opciones, descarga y metadatos."""
+import contextlib
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 
 from .config import META_YTDLP_IMPERSONATE
@@ -12,6 +14,63 @@ from .utils import format_duration, parse_time
 
 _ytdlp_youtube_dl = None
 _ytdlp_download_range_func = None
+_thread_ctx = threading.local()
+_popen_patched = False
+_popen_patch_lock = threading.Lock()
+
+
+def _install_popen_cancel_hook():
+    """Rastrea subprocesos lanzados por yt-dlp (ffmpeg, deno…) en el hilo del trabajo
+    para poder terminarlos de inmediato al cancelar."""
+    global _popen_patched
+    with _popen_patch_lock:
+        if _popen_patched:
+            return
+        from yt_dlp.utils import Popen as YdlPopen
+
+        orig_init = YdlPopen.__init__
+
+        def _tracked_init(self, *args, **kwargs):
+            ctx = getattr(_thread_ctx, "active", None)
+            if ctx is not None:
+                cancel_event, proc_holder = ctx
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UserCancelledError("Cancelado por el usuario")
+                orig_init(self, *args, **kwargs)
+                if proc_holder is not None:
+                    proc_holder["p"] = self
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            self.terminate()
+                        except OSError:
+                            pass
+                        raise UserCancelledError("Cancelado por el usuario")
+                return
+            orig_init(self, *args, **kwargs)
+
+        YdlPopen.__init__ = _tracked_init
+        _popen_patched = True
+
+
+@contextlib.contextmanager
+def _track_ytdlp_procs(cancel_event, proc_holder):
+    if cancel_event is None and proc_holder is None:
+        yield
+        return
+    prev = getattr(_thread_ctx, "active", None)
+    _thread_ctx.active = (cancel_event, proc_holder)
+    try:
+        yield
+    except UserCancelledError:
+        raise
+    except Exception:
+        if cancel_event is not None and cancel_event.is_set():
+            raise UserCancelledError("Cancelado por el usuario")
+        raise
+    finally:
+        _thread_ctx.active = prev
+        if proc_holder is not None:
+            proc_holder["p"] = None
 
 
 def _import_ytdlp():
@@ -21,6 +80,7 @@ def _import_ytdlp():
         from yt_dlp import YoutubeDL
         from yt_dlp.utils import download_range_func
 
+        _install_popen_cancel_hook()
         _ytdlp_youtube_dl = YoutubeDL
         _ytdlp_download_range_func = download_range_func
     return _ytdlp_youtube_dl, _ytdlp_download_range_func
@@ -303,22 +363,34 @@ def make_pp_hook(cancel_event, pct_hi, emit):
 _CLIP_TIME_EPS = 1e-3
 
 
+def _parse_clip_bound(raw, label: str) -> float | None:
+    if raw is None or not str(raw).strip():
+        return None
+    val = parse_time(str(raw))
+    if val is None:
+        raise ClipTimestampError(
+            f"El tiempo de {label} («{str(raw).strip()}») no es válido. "
+            "Usa formatos como 0:45, 1:30:00, 90s o 1m30s."
+        )
+    return val
+
+
 def clip_range_requested(start_time, end_time) -> bool:
-    return parse_time(start_time) is not None or parse_time(end_time) is not None
+    return bool(str(start_time or "").strip()) or bool(str(end_time or "").strip())
 
 
 def clip_seconds(start_time, end_time):
     """(inicio, fin|None) en segundos, o None si no se pidió recorte."""
     if not clip_range_requested(start_time, end_time):
         return None
-    s = parse_time(start_time)
-    e = parse_time(end_time)
+    s = _parse_clip_bound(start_time, "inicio")
+    e = _parse_clip_bound(end_time, "fin")
     return (s if s is not None else 0.0, e)
 
 
 def validate_clip_against_duration(start_time, end_time, duration: float) -> None:
-    start_sec = parse_time(start_time)
-    end_sec = parse_time(end_time)
+    start_sec = _parse_clip_bound(start_time, "inicio")
+    end_sec = _parse_clip_bound(end_time, "fin")
     if start_sec is None and end_sec is None:
         return
 
@@ -422,6 +494,7 @@ def download(
     cut_with_ytdlp=True,
     logger=print,
     cancel_event=None,
+    proc_holder=None,
     emit_progress=None,
     pct_lo=0,
     pct_hi=95,
@@ -467,7 +540,8 @@ def download(
         info = ydl.process_ie_result(ie, download=True)
         return DownloadResult(_final_filepath(ydl, info), info)
 
-    return _with_ydl(opts, logger, work)
+    with _track_ytdlp_procs(cancel_event, proc_holder):
+        return _with_ydl(opts, logger, work)
 
 
 # ============================================================
@@ -544,7 +618,16 @@ def pick_subtitle_codes(manual: dict, auto: dict, langs) -> dict:
     return out
 
 
-def download_subtitles(url, folder, langs, logger=print, cookies_browser=None) -> list:
+def download_subtitles(
+    url,
+    folder,
+    langs,
+    logger=print,
+    cookies_browser=None,
+    existing_info=None,
+    cancel_event=None,
+    proc_holder=None,
+) -> list:
     """Baja subtítulos (manuales o automáticos) como .srt en una pasada aparte.
 
     Va separado de la descarga principal: si YouTube responde 429 a los
@@ -552,6 +635,13 @@ def download_subtitles(url, folder, langs, logger=print, cookies_browser=None) -
     """
     if not langs:
         return []
+    if existing_info is not None:
+        pre = pick_subtitle_codes(
+            existing_info.get("subtitles"), existing_info.get("automatic_captions"), langs
+        )
+        if not pre:
+            logger("ℹ️ Este video no tiene subtítulos en los idiomas elegidos.")
+            return []
     opts = base_ydl_opts(url, logger, verbose=False, cookies_browser=cookies_browser)
     opts.update(
         {
@@ -567,15 +657,19 @@ def download_subtitles(url, folder, langs, logger=print, cookies_browser=None) -
         ie = _resolve_url_results(ydl, ydl.extract_info(url, download=False, process=False))
         chosen = pick_subtitle_codes(ie.get("subtitles"), ie.get("automatic_captions"), langs)
         if not chosen:
-            return ie.get("id"), {}
+            return ie.get("id"), {}, {}
         ydl.params["writesubtitles"] = any(not a for _c, a in chosen.values())
         ydl.params["writeautomaticsub"] = any(a for _c, a in chosen.values())
         ydl.params["subtitleslangs"] = [re.escape(c) for c, _a in chosen.values()]
-        ydl.process_ie_result(ie, download=True)
-        return ie.get("id"), chosen
+        processed = ydl.process_ie_result(ie, download=True)
+        req_subs = (processed.get("requested_subtitles") or {}) if isinstance(processed, dict) else {}
+        return ie.get("id"), chosen, req_subs
 
     try:
-        vid, chosen = _with_ydl(opts, logger, work)
+        with _track_ytdlp_procs(cancel_event, proc_holder):
+            vid, chosen, req_subs = _with_ydl(opts, logger, work)
+    except UserCancelledError:
+        raise
     except Exception as e:
         logger(f"⚠️ No se pudieron bajar los subtítulos: {str(e).splitlines()[0][:200]}")
         return []
@@ -583,9 +677,15 @@ def download_subtitles(url, folder, langs, logger=print, cookies_browser=None) -
     for lang in langs:
         if lang not in chosen:
             continue
-        path = os.path.join(folder, f"{vid}.vlsub.{chosen[lang][0]}.srt")
-        if os.path.exists(path):
-            out.append((path, lang))
+        code = chosen[lang][0]
+        # Usar la ruta real devuelta por yt-dlp (restrictfilenames puede haber sanitizado el id).
+        fp = (req_subs.get(code) or {}).get("filepath")
+        if fp and os.path.exists(fp):
+            out.append((fp, lang))
+            continue
+        fallback = os.path.join(folder, f"{vid}.vlsub.{code}.srt")
+        if os.path.exists(fallback):
+            out.append((fallback, lang))
     if not out:
         logger("ℹ️ Este video no tiene subtítulos en los idiomas elegidos.")
     return out

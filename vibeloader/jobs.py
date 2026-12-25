@@ -29,7 +29,7 @@ from .ffmpeg_core import (
     embed_subtitles,
 )
 from .logs import log_exception
-from .utils import FolderSnapshot, pick_auto_output_path, remove_files
+from .utils import FolderSnapshot, pick_auto_output_path, pick_id_output_path, remove_files, trim_srt_file
 from .ytdlp_core import (
     SPEC_CONVERT_SOURCE,
     SPEC_CONVERT_SOURCE_1080,
@@ -183,13 +183,14 @@ class JobRunner:
             cut_with_ytdlp=cut_with_ytdlp,
             logger=self._logger,
             cancel_event=self._cancel_event,
+            proc_holder=self._proc_holder,
             emit_progress=self._emit_progress,
             pct_lo=0,
             pct_hi=pct_hi,
             cookies_browser=self.options.cookies_browser,
         )
 
-    def _fetch_subtitles(self, pct):
+    def _fetch_subtitles(self, pct, existing_info=None):
         if self.options.subs_mode == SUBS_NONE or self.preset == PRESET_MP3:
             return []
         self._check_cancel()
@@ -200,42 +201,56 @@ class JobRunner:
             list(self.options.subs_langs),
             logger=self._logger,
             cookies_browser=self.options.cookies_browser,
+            existing_info=existing_info,
+            cancel_event=self._cancel_event,
+            proc_holder=self._proc_holder,
         )
         self._check_cancel()
         return subs
 
-    def _place_srt_files(self, subs, video_path):
+    def _place_srt_files(self, subs, video_path, clip=None):
         """Deja los .srt al lado del video: 'Video.es.srt', 'Video.en.srt'."""
         base = os.path.splitext(video_path)[0]
         for path, lang in subs:
             dst = f"{base}.{lang}.srt"
             try:
-                os.replace(path, dst)
-                self._logger(f"💬 Subtítulos guardados: {os.path.basename(dst)}")
+                if clip:
+                    s, e = clip
+                    count = trim_srt_file(path, dst, start=s or 0.0, end=e)
+                    remove_files([path], self._logger)
+                    if count > 0:
+                        self._logger(f"💬 Subtítulos guardados: {os.path.basename(dst)}")
+                    else:
+                        self._logger(f"ℹ️ No hay subtítulos ({lang}) en el fragmento recortado.")
+                else:
+                    os.replace(path, dst)
+                    self._logger(f"💬 Subtítulos guardados: {os.path.basename(dst)}")
             except OSError as e:
                 self._logger(f"⚠️ No se pudo guardar {dst}: {e}")
 
     def _run_convert(self):
         profile, spec, naming, done_msg = CONVERT_PRESETS[self.preset]
+        clip = clip_seconds(self.start_time, self.end_time)
         # El recorte lo hace ffmpeg en la misma pasada (una sola codificación).
         res = self._download(spec, cut_with_ytdlp=False, pct_hi=58)
         info = res.info
-        subs = self._fetch_subtitles(59)
+        subs = self._fetch_subtitles(59, existing_info=info)
         vid = str(info.get("id") or "video").strip()
         if naming == "id":
-            output_file = os.path.join(self.carpeta_salida, f"{vid}.mp4")
+            output_file = pick_id_output_path(self.carpeta_salida, vid, res.path)
         else:
             title = (info.get("title") or "video").strip()
             output_file = pick_auto_output_path(self.carpeta_salida, title, vid, res.path)
-        if not os.path.exists(output_file):
-            self._partial_outputs.append(output_file)
+        # Escribir primero a un temporal (.temp.) para no corromper un archivo previo si falla/cancela.
+        tmp_output = os.path.splitext(output_file)[0] + ".vlout.temp.mp4"
+        self._partial_outputs.append(tmp_output)
         embed = bool(subs) and self.options.subs_mode == SUBS_EMBED
         self._set_phase(PHASE_CONVERTING)
         convert(
             res.path,
-            output_file,
+            tmp_output,
             profile,
-            clip=clip_seconds(self.start_time, self.end_time),
+            clip=clip,
             encoder_mode=self.options.encoder_mode,
             target_mb=self.options.target_mb if self.preset == PRESET_TAMANO else None,
             subtitles=subs if embed else (),
@@ -246,18 +261,21 @@ class JobRunner:
             pct_lo=61,
             pct_hi=99,
         )
+        os.replace(tmp_output, output_file)
+        self._logger(f"💾 Guardado: {output_file}")
         if embed:
             self._logger(f"💬 Subtítulos incrustados: {', '.join(lang for _p, lang in subs)}")
         elif subs:
-            self._place_srt_files(subs, output_file)
+            self._place_srt_files(subs, output_file, clip=clip)
         remove_files([res.path], self._logger)
         self._logger(done_msg)
         return output_file, info.get("title") or ""
 
     def _run_direct(self):
         spec, done_msg = DIRECT_PRESETS[self.preset]
+        clip = clip_seconds(self.start_time, self.end_time)
         res = self._download(spec, cut_with_ytdlp=True, pct_hi=92)
-        subs = self._fetch_subtitles(93)
+        subs = self._fetch_subtitles(93, existing_info=res.info)
         if subs:
             if self.options.subs_mode == SUBS_EMBED and can_embed_subtitles(res.path):
                 self._set_phase(PHASE_CONVERTING)
@@ -265,13 +283,13 @@ class JobRunner:
                 embed_subtitles(
                     res.path,
                     subs,
-                    clip=clip_seconds(self.start_time, self.end_time),
+                    clip=clip,
                     logger=self._logger,
                     cancel_event=self._cancel_event,
                     proc_holder=self._proc_holder,
                 )
             else:
-                self._place_srt_files(subs, res.path)
+                self._place_srt_files(subs, res.path, clip=clip)
         self._logger(done_msg)
         return res.path, res.info.get("title") or ""
 

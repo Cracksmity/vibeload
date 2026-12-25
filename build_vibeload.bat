@@ -11,9 +11,14 @@ if exist ".venv\Scripts\activate.bat" (
 )
 
 echo.
-echo === Actualizando dependencias ===
-python -m pip install -U pip || goto :error
-python -m pip install -U -r requirements-dev.txt || goto :error
+if /I "%~1"=="--upgrade" (
+  echo === Actualizando dependencias ===
+  python -m pip install -U pip || goto :error
+  python -m pip install -U -r requirements-dev.txt || goto :error
+) else (
+  echo === Verificando dependencias ^(usa --upgrade para actualizarlas^) ===
+  python -m pip install -r requirements-dev.txt || goto :error
+)
 
 echo.
 echo === Tests ===
@@ -33,8 +38,21 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed ^
   --name VibeLoader ^
   --icon assets\icono.ico ^
   --splash assets\splash.png ^
+  --version-file build\version_info.txt ^
   --add-data "assets\icono.ico;assets" ^
   --add-data "assets\splash.png;assets" ^
+  --exclude-module PySide6.QtQml ^
+  --exclude-module PySide6.QtQuick ^
+  --exclude-module PySide6.QtQuickWidgets ^
+  --exclude-module PySide6.QtPdf ^
+  --exclude-module PySide6.QtPdfWidgets ^
+  --exclude-module PySide6.QtOpenGL ^
+  --exclude-module PySide6.QtOpenGLWidgets ^
+  --exclude-module PySide6.QtNetwork ^
+  --exclude-module PySide6.QtSql ^
+  --exclude-module PySide6.QtTest ^
+  --exclude-module PySide6.QtDBus ^
+  --exclude-module PySide6.QtPrintSupport ^
   --collect-all curl_cffi ^
   --collect-all yt_dlp_ejs ^
   --collect-submodules yt_dlp ^

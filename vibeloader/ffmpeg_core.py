@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from .errors import FfmpegError, TargetSizeTooSmallError, UserCancelledError
 from .tools import ffmpeg_exe, ffprobe_exe, no_window_flags
+from .utils import trim_srt_file
 
 # ============================================================
 # PERFILES
@@ -81,6 +82,8 @@ FFMPEG_PROFILE_TARGET = FfmpegProfile(
     max_short=1080,
     h264_profile="main",
     h264_level="4.0",
+    copy_profiles=("Constrained Baseline", "Baseline", "Main", "High"),
+    copy_max_level=40,
 )
 
 CPU_ENCODERS = {"h264": "libx264", "hevc": "libx265"}
@@ -184,11 +187,12 @@ def probe_media(path) -> MediaInfo:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=False,
             creationflags=no_window_flags(),
         )
         return parse_ffprobe_json(json.loads(r.stdout or "{}"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return MediaInfo()
 
 
@@ -238,13 +242,6 @@ class ConversionPlan:
     audio_copy: bool
     dims: tuple | None  # None = sin escalar
     fps_str: str | None  # None = conservar
-
-
-def _level_value(level_str: str | None) -> int:
-    try:
-        return int(round(float(level_str) * 10))
-    except (TypeError, ValueError):
-        return 0
 
 
 def plan_conversion(profile: FfmpegProfile, info: MediaInfo, clip=None) -> ConversionPlan:
@@ -387,6 +384,12 @@ def mark_hw_broken(codec: str):
         _hw_cache[codec] = None
 
 
+def reset_hw_cache():
+    """Olvida la detección previa (p. ej. tras instalar o reinstalar ffmpeg)."""
+    with _hw_lock:
+        _hw_cache.clear()
+
+
 def pick_encoder(codec: str, encoder_mode: str = "auto") -> str:
     if encoder_mode == "auto":
         hw = detect_hw_encoder(codec)
@@ -423,15 +426,23 @@ def video_encoder_args(encoder: str, profile: FfmpegProfile, bitrate_k: int | No
         a += ["-preset", "medium", "-global_quality", str(q + 2)]
         if encoder.startswith("h264") and profile.h264_profile:
             a += ["-profile:v", profile.h264_profile]
+            if profile.h264_level:
+                a += ["-level", profile.h264_level]
     elif encoder.endswith("_amf"):
         # Calibrado con contenido real (RX 6600): QP = CRF+4 en H.264 y CRF+2 en
         # HEVC dan el mismo peso que libx264/libx265 con calidad (SSIM) parecida.
         qp = str(q + (4 if encoder.startswith("h264") else 2))
         a += ["-quality", "balanced", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp]
         if encoder.startswith("h264"):
-            a += ["-qp_b", qp]
+            if not baseline:
+                a += ["-qp_b", qp]
             if profile.h264_profile:
                 a += ["-profile:v", "constrained_baseline" if baseline else profile.h264_profile]
+            if profile.h264_level:
+                a += ["-level", profile.h264_level]
+        elif encoder.startswith("hevc"):
+            # Sin -level, hevc_amf declara L5.2 incluso en 720p30; L4.1 es compatible con TVs/móviles.
+            a += ["-level", "4.1"]
 
     if baseline and encoder.startswith(("h264", "libx264")):
         a += ["-bf", "0"]
@@ -480,7 +491,9 @@ def build_convert_cmd(
     cmd += [] if subtitles else ["-sn"]
     cmd += ["-dn", "-map_metadata", "0"]
 
-    if plan.video_copy:
+    if not info.has_video:
+        cmd += ["-vn"]
+    elif plan.video_copy:
         cmd += ["-c:v", "copy"]
     else:
         vf = []
@@ -529,30 +542,58 @@ def can_embed_subtitles(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in (".mp4", ".m4v", ".mov", ".mkv")
 
 
-def embed_subtitles(video, subtitles, *, clip=None, logger=print, cancel_event=None, proc_holder=None):
-    """Agrega pistas de subtítulos a un video ya descargado, sin recodificar."""
-    base, ext = os.path.splitext(video)
-    tmp = base + ".temp" + ext
-    cmd = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y", "-i", video]
-    s = clip[0] if clip else None
+def build_embed_subtitles_cmd(video, subtitles, dst, *, clip=None) -> list:
+    cmd = [
+        ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-progress", "pipe:1", "-nostats", "-y", "-i", video,
+    ]
+    s, e = clip if clip else (None, None)
     for path, _lang in subtitles:
         if s:
             cmd += ["-ss", f"{s:.3f}"]  # el video recortado empieza en s
         cmd += ["-i", path]
+    if e is not None:
+        cmd += ["-t", f"{e - (s or 0):.3f}"]
     cmd += ["-map", "0"]
     for i in range(len(subtitles)):
         cmd += ["-map", f"{i + 1}:0"]
-    cmd += ["-c", "copy"] + _subtitle_codec_args(subtitles, video) + ["-movflags", "+faststart", tmp]
+    cmd += ["-c", "copy"] + _subtitle_codec_args(subtitles, video) + ["-movflags", "+faststart", dst]
+    return cmd
+
+
+def embed_subtitles(video, subtitles, *, clip=None, logger=print, cancel_event=None, proc_holder=None):
+    """Agrega pistas de subtítulos a un video ya descargado, sin recodificar."""
+    base, ext = os.path.splitext(video)
+    tmp = base + ".temp" + ext
+    trimmed_files = []
+    subs_to_mux = list(subtitles)
     try:
+        if clip:
+            s, e = clip
+            subs_to_mux = []
+            for idx, (path, lang) in enumerate(subtitles):
+                trimmed = f"{base}.vlsub.trim{idx}.srt"
+                if trim_srt_file(path, trimmed, start=s or 0.0, end=e) > 0:
+                    trimmed_files.append(trimmed)
+                    subs_to_mux.append((trimmed, lang))
+            if not subs_to_mux:
+                logger("ℹ️ No hay subtítulos dentro del fragmento recortado.")
+                return
+        # Si ya recortamos los .srt en Python, no tocamos la duración del video de entrada.
+        cmd = build_embed_subtitles_cmd(video, subs_to_mux, tmp, clip=None)
         run_ffmpeg_cmd(
             cmd, None, logger=logger, emit_progress=None, cancel_event=cancel_event,
             proc_holder=proc_holder, pct_lo=0, pct_hi=100,
         )
         os.replace(tmp, video)
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    logger(f"💬 Subtítulos incrustados: {', '.join(lang for _p, lang in subtitles)}")
+        for p in [tmp, *trimmed_files]:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    logger(f"💬 Subtítulos incrustados: {', '.join(lang for _p, lang in subs_to_mux)}")
 
 
 # ============================================================
@@ -598,6 +639,11 @@ def run_ffmpeg_cmd(
 
     if proc_holder is not None:
         proc_holder["p"] = proc
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     tail = collections.deque(maxlen=40)
 
@@ -645,6 +691,12 @@ def run_ffmpeg_cmd(
             proc.kill()
             ret = -1
         t_err.join(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
     if cancel_event is not None and cancel_event.is_set():
         raise UserCancelledError("Cancelado durante la conversión")
@@ -655,6 +707,22 @@ def run_ffmpeg_cmd(
         raise FfmpegError(f"FFmpeg falló: {reason}")
     if emit_progress:
         emit_progress(pct_hi, f"{label}: listo")
+
+
+_NON_ENCODER_ERROR_HINTS = (
+    "no space left",
+    "winerror 112",
+    "no hay suficiente espacio",
+    "permission denied",
+    "winerror 5",
+    "no such file or directory",
+    "no se encontró ffmpeg",
+)
+
+
+def _is_non_encoder_ffmpeg_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(h in low for h in _NON_ENCODER_ERROR_HINTS)
 
 
 def _describe(plan: ConversionPlan, encoder: str | None) -> str:
@@ -718,15 +786,16 @@ def convert(
     cmd = build_convert_cmd(src, dst, profile, plan, info, encoder=encoder, clip=clip, subtitles=subs)
     try:
         run_ffmpeg_cmd(cmd, duration, pct_lo=pct_lo, pct_hi=pct_hi, **kw)
-    except FfmpegError:
-        if not encoder or not is_hw_encoder(encoder):
+    except FfmpegError as hw_err:
+        if not encoder or not is_hw_encoder(encoder) or _is_non_encoder_ffmpeg_error(hw_err):
             raise
         logger(f"⚠️ Falló {encoder_label(encoder)}; reintentando con CPU…")
-        mark_hw_broken(profile.codec)
-        encoder = CPU_ENCODERS[profile.codec]
-        cmd = build_convert_cmd(src, dst, profile, plan, info, encoder=encoder, clip=clip, subtitles=subs)
+        cpu_enc = CPU_ENCODERS[profile.codec]
+        cmd = build_convert_cmd(src, dst, profile, plan, info, encoder=cpu_enc, clip=clip, subtitles=subs)
         run_ffmpeg_cmd(cmd, duration, pct_lo=pct_lo, pct_hi=pct_hi, **kw)
-    logger(f"✅ Conversión terminada: {dst}")
+        # Solo marcamos el encoder de hardware como roto si el mismo archivo sí funcionó en CPU.
+        mark_hw_broken(profile.codec)
+    logger("✅ Conversión terminada.")
 
 
 def _convert_target_size(src, dst, profile, info, clip, duration, target_mb, pct_lo, pct_hi, kw):
@@ -734,7 +803,7 @@ def _convert_target_size(src, dst, profile, info, clip, duration, target_mb, pct
     subs = kw.pop("subtitles", ())
     limit_bytes = target_mb * 1024 * 1024
 
-    plan = plan_conversion(FFMPEG_PROFILE_WHATSAPP, info, clip)
+    plan = plan_conversion(profile, info, clip)
     if not clip and plan.video_copy and plan.audio_copy and os.path.getsize(src) <= limit_bytes:
         logger(f"⚡ Ya pesa menos de {target_mb:g} MB y es compatible: se copia sin recodificar.")
         cmd = build_convert_cmd(src, dst, profile, plan, info, clip=clip, subtitles=subs)

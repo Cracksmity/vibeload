@@ -1,16 +1,22 @@
 import pytest
 
-from vibeloader.errors import TargetSizeTooSmallError
+from vibeloader import ffmpeg_core
+from vibeloader.errors import FfmpegError, TargetSizeTooSmallError
 from vibeloader.ffmpeg_core import (
     FFMPEG_PROFILE_CAR,
     FFMPEG_PROFILE_CURSOS,
+    FFMPEG_PROFILE_TARGET,
     FFMPEG_PROFILE_WHATSAPP,
     ConversionPlan,
     MediaInfo,
     build_convert_cmd,
+    build_embed_subtitles_cmd,
+    convert,
+    embed_subtitles,
     fit_dimensions,
     parse_ffprobe_json,
     plan_conversion,
+    reset_hw_cache,
     target_bitrates,
     video_encoder_args,
 )
@@ -119,3 +125,133 @@ def test_parse_ffprobe_json_skips_cover_art():
     }
     info = parse_ffprobe_json(data)
     assert info.duration == 12.5 and not info.has_video and info.acodec == "mp3"
+
+
+def test_hw_encoder_args_include_levels():
+    car_amf = video_encoder_args("h264_amf", FFMPEG_PROFILE_CAR)
+    assert car_amf[car_amf.index("-level") + 1] == "3.1"
+    assert "-qp_b" not in car_amf
+
+    wa_amf = video_encoder_args("h264_amf", FFMPEG_PROFILE_WHATSAPP)
+    assert wa_amf[wa_amf.index("-level") + 1] == "4.0"
+    assert "-qp_b" in wa_amf
+
+    car_qsv = video_encoder_args("h264_qsv", FFMPEG_PROFILE_CAR)
+    assert car_qsv[car_qsv.index("-level") + 1] == "3.1"
+
+    hevc_amf = video_encoder_args("hevc_amf", FFMPEG_PROFILE_CURSOS)
+    assert hevc_amf[hevc_amf.index("-level") + 1] == "4.1"
+    assert "hvc1" in hevc_amf
+
+
+def test_target_profile_allows_1080p_copy():
+    info = _yt720(width=1920, height=1080, vlevel=40)
+    plan = plan_conversion(FFMPEG_PROFILE_TARGET, info)
+    assert plan.video_copy and plan.audio_copy and plan.dims is None
+
+
+def test_hw_fallback_cache_invalidation(monkeypatch, tmp_path):
+    src = tmp_path / "in.mp4"
+    dst = tmp_path / "out.mp4"
+    src.write_bytes(b"0")
+    info = _yt720(vcodec="vp9")
+    monkeypatch.setattr(ffmpeg_core, "probe_media", lambda _p: info)
+
+    # 1. Error no relacionado al encoder (disco lleno): no reintenta ni marca HW roto.
+    reset_hw_cache()
+    ffmpeg_core._hw_cache["h264"] = "h264_amf"
+    calls = []
+
+    def fail_disk(cmd, *_a, **_kw):
+        calls.append(cmd)
+        raise FfmpegError("FFmpeg falló: No space left on device")
+
+    monkeypatch.setattr(ffmpeg_core, "run_ffmpeg_cmd", fail_disk)
+    with pytest.raises(FfmpegError):
+        convert(str(src), str(dst), FFMPEG_PROFILE_WHATSAPP, logger=lambda _m: None)
+    assert len(calls) == 1
+    assert ffmpeg_core._hw_cache["h264"] == "h264_amf"
+
+    # 2. Falla HW y también falla CPU (fuente corrupta): no envenena la caché de HW.
+    calls.clear()
+
+    def fail_both(cmd, *_a, **_kw):
+        calls.append(cmd)
+        raise FfmpegError("FFmpeg falló: Invalid data found")
+
+    monkeypatch.setattr(ffmpeg_core, "run_ffmpeg_cmd", fail_both)
+    with pytest.raises(FfmpegError):
+        convert(str(src), str(dst), FFMPEG_PROFILE_WHATSAPP, logger=lambda _m: None)
+    assert len(calls) == 2
+    assert ffmpeg_core._hw_cache["h264"] == "h264_amf"
+
+    # 3. Falla HW pero CPU sí funciona: marca HW roto; reset_hw_cache lo limpia.
+    calls.clear()
+
+    def fail_hw_only(cmd, *_a, **_kw):
+        calls.append(cmd)
+        if "h264_amf" in cmd:
+            raise FfmpegError("FFmpeg falló: AMF init error")
+
+    monkeypatch.setattr(ffmpeg_core, "run_ffmpeg_cmd", fail_hw_only)
+    convert(str(src), str(dst), FFMPEG_PROFILE_WHATSAPP, logger=lambda _m: None)
+    assert len(calls) == 2
+    assert ffmpeg_core._hw_cache["h264"] is None
+    reset_hw_cache()
+    assert "h264" not in ffmpeg_core._hw_cache
+
+
+def test_build_embed_subtitles_cmd_with_clip():
+    cmd = build_embed_subtitles_cmd("v.mp4", [("s.es.srt", "es")], "out.mp4", clip=(10.0, 25.0))
+    assert cmd[cmd.index("-ss") + 1] == "10.000"
+    assert cmd[cmd.index("-t") + 1] == "15.000"
+
+
+def test_embed_subtitles_trims_and_skips_empty_clip(monkeypatch, tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    srt = tmp_path / "v.vlsub.es.srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nAntes\n\n"
+        "2\n00:00:12,000 --> 00:00:15,000\nDentro\n\n"
+        "3\n00:50:00,000 --> 00:51:00,000\nDespues\n",
+        encoding="utf-8",
+    )
+    captured = []
+
+    def fake_run(cmd, *_a, **_kw):
+        sub_inputs = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "-i"][1:]
+        captured.append((cmd, [open(p, encoding="utf-8").read() for p in sub_inputs]))
+        with open(cmd[-1], "wb") as f:
+            f.write(b"muxed")
+
+    monkeypatch.setattr(ffmpeg_core, "run_ffmpeg_cmd", fake_run)
+    embed_subtitles(str(video), [(str(srt), "es")], clip=(10.0, 20.0), logger=lambda _m: None)
+    assert len(captured) == 1
+    cmd, texts = captured[0]
+    assert "-ss" not in cmd and "-t" not in cmd
+    assert "00:00:02,000 --> 00:00:05,000\nDentro" in texts[0]
+    assert "Despues" not in texts[0]
+
+    # Rango sin subtítulos: no ejecuta ffmpeg.
+    captured.clear()
+    embed_subtitles(str(video), [(str(srt), "es")], clip=(30.0, 40.0), logger=lambda _m: None)
+    assert captured == []
+
+
+def test_build_cmd_audio_only_uses_vn_without_vf():
+    info = MediaInfo(duration=30.0, has_video=False, has_audio=True, acodec="opus", achannels=2, asample_rate=48000)
+    plan = plan_conversion(FFMPEG_PROFILE_WHATSAPP, info)
+    cmd = build_convert_cmd("in.webm", "out.mp4", FFMPEG_PROFILE_WHATSAPP, plan, info, encoder="libx264")
+    assert "-vn" in cmd and "-vf" not in cmd and "-c:v" not in cmd
+
+
+def test_probe_media_handles_timeout(monkeypatch):
+    import subprocess
+
+    def boom(*_a, **_kw):
+        raise subprocess.TimeoutExpired("ffprobe", 30)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    info = ffmpeg_core.probe_media("hang.mp4")
+    assert not info.has_video and not info.has_audio and info.duration is None

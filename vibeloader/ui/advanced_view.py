@@ -33,9 +33,10 @@ from ..config import (
     TARGET_SIZE_CHOICES,
     preset_label,
 )
-from ..errors import friendly
+from ..errors import ClipTimestampError, friendly
 from ..jobs import PHASE_CONVERTING, PHASE_DOWNLOADING, SUBS_EMBED, SUBS_NONE, SUBS_SRT, JobOptions
 from ..urls import find_url_in_text, is_http_url
+from ..ytdlp_core import clip_seconds
 from .widgets import Chip, ElidedLabel, FlowLayout, Popover, repolish
 
 COOKIE_BROWSERS = (
@@ -326,6 +327,7 @@ class AdvancedView(QWidget):
         self.log_box = QTextEdit()
         self.log_box.setObjectName("Log")
         self.log_box.setReadOnly(True)
+        self.log_box.document().setMaximumBlockCount(2000)
         self.log_box.setPlaceholderText("Aquí aparecen los detalles técnicos de cada descarga.")
         log_page = QWidget()
         lgl = QVBoxLayout(log_page)
@@ -367,8 +369,9 @@ class AdvancedView(QWidget):
         fl2.addWidget(self.queue_label)
         root.addWidget(foot)
 
-        QShortcut(QKeySequence("Ctrl+Return"), self, self._on_start)
-        QShortcut(QKeySequence("Ctrl+Enter"), self, self._on_start)
+        for seq in ("Ctrl+Return", "Ctrl+Enter"):
+            sc = QShortcut(QKeySequence(seq), self, self._on_start)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._on_preset_changed()
         self.set_queue([])
 
@@ -474,6 +477,13 @@ class AdvancedView(QWidget):
             subs_langs=tuple(self.subs_lang_combo.currentData() or ("es",)),
         )
 
+    def subs_summary(self) -> str:
+        mode = self.subs_mode_combo.currentData()
+        if mode == SUBS_NONE:
+            return ""
+        how = ".srt" if mode == SUBS_SRT else "incrustados"
+        return f"CC {self.subs_lang_combo.currentText()} ({how})"
+
     def set_cookies_browser(self, browser: str | None):
         _select(self.cookies_combo, browser)
 
@@ -514,7 +524,7 @@ class AdvancedView(QWidget):
             self._rows[job.id] = row
         pending = sum(1 for j in jobs if j.status == "en cola")
         running = any(j.status == "descargando" for j in jobs)
-        finished = any(j.status in ("listo", "error", "cancelado") for j in jobs)
+        finished = any(j.status in ("listo", "error", "cancelado", "lista") for j in jobs)
         self.tabs.setTabText(0, f"Cola · {pending + running}" if pending or running else "Cola")
         self.queue_list.setVisible(bool(jobs))
         self.empty_label.setVisible(not jobs)
@@ -596,8 +606,14 @@ class AdvancedView(QWidget):
         self._set_folder(self._default_dirs.get(self.current_preset(), ""), custom=False)
 
     def _open_folder(self):
-        if self._folder and os.path.isdir(self._folder):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self._folder))
+        if not self._folder:
+            return
+        if not os.path.isdir(self._folder):
+            try:
+                os.makedirs(self._folder, exist_ok=True)
+            except OSError:
+                return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self._folder))
 
     def _do_paste(self):
         clip = QGuiApplication.clipboard()
@@ -625,10 +641,25 @@ class AdvancedView(QWidget):
         if preset == PRESET_TAMANO and self.target_size_mb() is None:
             self.size_combo.setFocus()
             self.append_log("⚠️ Escribe un peso máximo válido en MB (por ejemplo 25).")
+            self.tabs.setCurrentIndex(1)
             return
-        self.request_start.emit(
-            url, preset, self._folder, self.start_edit.text().strip(), self.end_edit.text().strip()
-        )
+        start_txt = self.start_edit.text().strip()
+        end_txt = self.end_edit.text().strip()
+        try:
+            clip = clip_seconds(start_txt, end_txt)
+        except ClipTimestampError as err:
+            self.append_log("⚠️ " + str(err))
+            self.tabs.setCurrentIndex(1)
+            self.trim_chip.popover.open_below(self.trim_chip)
+            return
+        if clip is not None:
+            s, e = clip
+            if s < 0 or (e is not None and s >= e):
+                self.append_log("⚠️ Revisa el recorte: el inicio debe ser ≥ 0 y menor que el fin.")
+                self.tabs.setCurrentIndex(1)
+                self.trim_chip.popover.open_below(self.trim_chip)
+                return
+        self.request_start.emit(url, preset, self._folder, start_txt, end_txt)
         self.tabs.setCurrentIndex(0)
 
     # ---------- Arrastrar y soltar ----------

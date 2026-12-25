@@ -285,9 +285,3 @@ class ElidedLabel(QLabel):
     def _refresh(self):
         w = max(10, self.width())
         super().setText(self.fontMetrics().elidedText(self._full, self._mode, w))
-
-
-def hspacer() -> QWidget:
-    w = QWidget()
-    w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-    return w

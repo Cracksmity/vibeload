@@ -15,7 +15,16 @@ def _referer_for_image_url(url: str) -> str:
     return f"https://{host}/"
 
 
-def fetch_thumbnail_bytes(url: str, timeout: float = 12.0) -> bytes:
+MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _is_http_image_url(url) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def fetch_thumbnail_bytes(url: str, timeout: float = 12.0, max_bytes: int = MAX_THUMBNAIL_BYTES) -> bytes:
+    if not _is_http_image_url(url):
+        raise ValueError("URL de miniatura no válida")
     req = urllib.request.Request(
         url,
         headers={
@@ -30,7 +39,10 @@ def fetch_thumbnail_bytes(url: str, timeout: float = 12.0) -> bytes:
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Miniatura demasiado grande")
+    return data
 
 
 def collect_thumbnail_urls(info: dict) -> list:
@@ -44,9 +56,9 @@ def collect_thumbnail_urls(info: dict) -> list:
 
         for t in sorted(thumbs, key=area, reverse=True):
             u = t.get("url")
-            if isinstance(u, str) and u.startswith("http") and u not in out:
+            if _is_http_image_url(u) and u not in out:
                 out.append(u)
     main = info.get("thumbnail")
-    if isinstance(main, str) and main.startswith("http") and main not in out:
+    if _is_http_image_url(main) and main not in out:
         out.insert(0, main)
     return out

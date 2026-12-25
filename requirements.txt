@@ -1,5 +1,6 @@
 # [default] trae yt-dlp-ejs (necesario para resolver los retos JS de YouTube),
 # mutagen, brotli, websockets, etc. [curl-cffi] instala la versión de curl_cffi
 # que yt-dlp soporta para la huella TLS (impersonate) que usan Facebook/Instagram.
+# PySide6-Essentials trae QtCore/QtGui/QtWidgets sin los Addons (WebEngine, 3D, PDF…).
 yt-dlp[default,curl-cffi]>=2026.8.19
-PySide6>=6.5.0
+PySide6-Essentials>=6.5.0

@@ -26,6 +26,10 @@ from .tools import app_data_dir
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
 PYPI_VERSION_URL = "https://pypi.org/pypi/{name}/{version}/json"
 
+MAX_JSON_BYTES = 5 * 1024 * 1024
+MAX_CHECKSUM_BYTES = 1 * 1024 * 1024
+MAX_WHEEL_BYTES = 50 * 1024 * 1024
+
 
 def overlay_dir() -> str:
     return os.path.join(app_data_dir(), "ytdlp_lib")
@@ -80,10 +84,17 @@ def activate_overlay() -> str | None:
 # ------------------------------------------------------------
 
 
+def _read_bounded(resp, max_bytes: int, label: str) -> bytes:
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"La respuesta de {label} excede el tamaño máximo esperado.")
+    return data
+
+
 def _get_json(url: str, timeout: float = 20) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+        return json.loads(_read_bounded(r, MAX_JSON_BYTES, "JSON").decode("utf-8"))
 
 
 def _pick_wheel(release_files: list) -> dict:
@@ -96,7 +107,7 @@ def _pick_wheel(release_files: list) -> dict:
 def _download_verified(file_info: dict, timeout: float = 60) -> bytes:
     req = urllib.request.Request(file_info["url"], headers={"User-Agent": BROWSER_UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read()
+        data = _read_bounded(r, MAX_WHEEL_BYTES, "wheel")
     expected = (file_info.get("digests") or {}).get("sha256")
     if not expected or hashlib.sha256(data).hexdigest() != expected:
         raise RuntimeError("La descarga de PyPI no coincide con su SHA-256; se descarta.")
@@ -112,13 +123,71 @@ def _ejs_requirement(info: dict) -> str | None:
     return None
 
 
+def _requires_ejs(info: dict) -> bool:
+    """True si la release declara yt-dlp-ejs (con ==, >=, ~= o sin pin exacto)."""
+    for req in info.get("requires_dist") or []:
+        if re.match(r"yt-dlp-ejs(?:\s|\[|[=<>~!;,]|$)", req):
+            return True
+    return False
+
+
 def _extract_wheel(data: bytes, dest: str):
+    dest_real = os.path.realpath(dest)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        for member in z.namelist():
-            # Solo el código; .dist-info y .data (manuales, completions) no hacen falta.
-            if ".dist-info/" in member or ".data/" in member or member.startswith(("..", "/")):
+        for zi in z.infolist():
+            if zi.is_dir():
                 continue
-            z.extract(member, dest)
+            # Rechazar enlaces simbólicos dentro del zip.
+            if ((zi.external_attr >> 16) & 0o170000) == 0o120000:
+                continue
+            norm = zi.filename.replace("\\", "/")
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                raise RuntimeError(f"Ruta inválida dentro del paquete: {zi.filename}")
+            parts = [p for p in norm.split("/") if p]
+            if not parts or any(p in (".", "..") for p in parts):
+                raise RuntimeError(f"Ruta inválida dentro del paquete: {zi.filename}")
+            # Solo el código; .dist-info y .data (manuales, completions) no hacen falta.
+            if any(p.endswith((".dist-info", ".data")) for p in parts[:-1]):
+                continue
+            target = os.path.realpath(os.path.join(dest_real, *parts))
+            if os.path.commonpath([dest_real, target]) != dest_real:
+                raise RuntimeError(f"Ruta fuera de destino dentro del paquete: {zi.filename}")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(zi) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def _cleanup_stale_dirs(base: str):
+    parent = os.path.dirname(base)
+    prefix = os.path.basename(base) + ".old"
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return
+    for name in names:
+        if name == prefix or name.startswith(prefix + "."):
+            shutil.rmtree(os.path.join(parent, name), ignore_errors=True)
+
+
+def _swap_overlay_dir(tmp: str, base: str):
+    """Reemplaza base por tmp con respaldo único y rollback si falla el segundo rename."""
+    _cleanup_stale_dirs(base)
+    backup = f"{base}.old.{os.getpid()}.{int(time.time() * 1000)}"
+    moved_old = False
+    try:
+        if os.path.isdir(base):
+            os.replace(base, backup)
+            moved_old = True
+        os.replace(tmp, base)
+    except OSError:
+        if moved_old and not os.path.exists(base) and os.path.isdir(backup):
+            try:
+                os.replace(backup, base)
+            except OSError:
+                pass
+        raise
+    if moved_old:
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def latest_ytdlp_version() -> str:
@@ -145,33 +214,56 @@ def install_latest_ytdlp(current_version: str, logger=print) -> str | None:
     if ejs_ver:
         ejs_data = _get_json(PYPI_VERSION_URL.format(name="yt-dlp-ejs", version=ejs_ver))
         ejs_wheel = _download_verified(_pick_wheel(ejs_data["urls"]))
+    elif _requires_ejs(data["info"]):
+        ejs_data = _get_json(PYPI_URL.format(name="yt-dlp-ejs"))
+        ejs_ver = ejs_data["info"]["version"]
+        ejs_wheel = _download_verified(_pick_wheel(ejs_data["urls"]))
 
     base = overlay_dir()
-    tmp = base + ".new"
-    old = base + ".old"
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
-    _extract_wheel(wheel, tmp)
-    if ejs_wheel:
-        _extract_wheel(ejs_wheel, tmp)
-    with open(_marker_path(tmp), "w", encoding="utf-8") as f:
-        json.dump({"yt_dlp": latest, "yt_dlp_ejs": ejs_ver, "installed": time.time()}, f)
-
-    shutil.rmtree(old, ignore_errors=True)
-    if os.path.isdir(base):
-        os.replace(base, old)
-    os.replace(tmp, base)
-    shutil.rmtree(old, ignore_errors=True)  # si algo sigue abierto, se limpia la próxima vez
+    tmp = f"{base}.new.{os.getpid()}.{int(time.time() * 1000)}"
+    os.makedirs(tmp, exist_ok=True)
+    try:
+        _extract_wheel(wheel, tmp)
+        if ejs_wheel:
+            _extract_wheel(ejs_wheel, tmp)
+        with open(_marker_path(tmp), "w", encoding="utf-8") as f:
+            json.dump({"yt_dlp": latest, "yt_dlp_ejs": ejs_ver, "installed": time.time()}, f)
+        _swap_overlay_dir(tmp, base)
+    finally:
+        if os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
     logger(f"✅ yt-dlp {latest} instalado. Reinicia VibeLoader para usarlo.")
     return latest
 
 
-def pip_update_ytdlp(logger=print) -> bool:
-    """Modo desarrollo: actualiza con pip en el entorno actual."""
+def _installed_ytdlp_version_subprocess() -> str:
     import subprocess
 
     from .tools import no_window_flags
 
+    try:
+        r = subprocess.run(
+            [sys.executable, "-c", "import yt_dlp.version; print(yt_dlp.version.__version__)"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=no_window_flags(),
+        )
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def pip_update_ytdlp(current_version: str = "", logger=print) -> str | None:
+    """Modo desarrollo: actualiza con pip en el entorno actual.
+
+    Devuelve la nueva versión si efectivamente se actualizó, o None si ya estaba al día.
+    """
+    import subprocess
+
+    from .tools import no_window_flags
+
+    before = current_version or _installed_ytdlp_version_subprocess()
     r = subprocess.run(
         [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "yt-dlp[default,curl-cffi]"],
         capture_output=True,
@@ -181,8 +273,12 @@ def pip_update_ytdlp(logger=print) -> bool:
     )
     if r.returncode != 0:
         raise RuntimeError("pip no pudo actualizar yt-dlp: " + (r.stderr or "").strip()[-300:])
-    logger("✅ yt-dlp actualizado con pip (se usa al reiniciar la app).")
-    return True
+    after = _installed_ytdlp_version_subprocess()
+    if after and parse_version(after) > parse_version(before):
+        logger(f"✅ yt-dlp actualizado con pip a {after} (se usa al reiniciar la app).")
+        return after
+    logger(f"✅ yt-dlp está al día ({after or before or 'desconocida'}).")
+    return None
 
 
 def should_check_now(last_check: float, interval_hours: float = 24) -> bool:
@@ -224,7 +320,8 @@ def ffmpeg_release_info() -> tuple:
     if sums:
         req = urllib.request.Request(sums["browser_download_url"], headers={"User-Agent": BROWSER_UA})
         with urllib.request.urlopen(req, timeout=30) as r:
-            for line in r.read().decode("utf-8", "replace").splitlines():
+            body = _read_bounded(r, MAX_CHECKSUM_BYTES, "checksums").decode("utf-8", "replace")
+            for line in body.splitlines():
                 parts = line.split()
                 if len(parts) == 2 and parts[1].lstrip("*") == asset["name"]:
                     expected = parts[0].lower()
@@ -239,10 +336,14 @@ def install_ffmpeg(dest_bin: str, progress=None, is_cancelled=lambda: False, ass
     total = int(asset.get("size") or 0)
     os.makedirs(os.path.dirname(dest_bin), exist_ok=True)
     tmp_zip = os.path.join(os.path.dirname(dest_bin), "ffmpeg_download.zip.part")
+    staged = []
     h = hashlib.sha256()
     done = 0
     try:
-        req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": BROWSER_UA})
+        url = asset["browser_download_url"]
+        if not str(url).startswith("https://"):
+            raise RuntimeError("URL de descarga de ffmpeg inválida.")
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
         with urllib.request.urlopen(req, timeout=60) as r, open(tmp_zip, "wb") as f:
             while True:
                 if is_cancelled():
@@ -263,7 +364,9 @@ def install_ffmpeg(dest_bin: str, progress=None, is_cancelled=lambda: False, ass
             for member in z.namelist():
                 name = member.rsplit("/", 1)[-1]
                 if name in wanted and "/bin/" in member:
-                    with z.open(member) as src, open(os.path.join(dest_bin, name + ".new"), "wb") as out:
+                    dst_new = os.path.join(dest_bin, name + ".new")
+                    staged.append(dst_new)
+                    with z.open(member) as src, open(dst_new, "wb") as out:
                         shutil.copyfileobj(src, out)
                     wanted.discard(name)
         if wanted:
@@ -272,7 +375,9 @@ def install_ffmpeg(dest_bin: str, progress=None, is_cancelled=lambda: False, ass
             os.replace(os.path.join(dest_bin, name + ".new"), os.path.join(dest_bin, name))
         return asset["name"]
     finally:
-        try:
-            os.remove(tmp_zip)
-        except OSError:
-            pass
+        for p in [tmp_zip, *staged]:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass

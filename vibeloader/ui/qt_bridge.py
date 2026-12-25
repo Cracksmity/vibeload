@@ -86,15 +86,39 @@ class BackgroundTask(QObject):
         self._fn = fn
         self._name = name
         self.cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def start(self):
-        threading.Thread(target=self._run, name=self._name, daemon=True).start()
+        self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: float = 2.0):
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def emit_log(self, msg: str):
+        try:
+            self.log.emit(msg)
+        except RuntimeError:
+            pass
+
+    def emit_progress(self, done, total):
+        try:
+            self.progress.emit(done, total)
+        except RuntimeError:
+            pass
 
     def _run(self):
         try:
             result = self._fn(self)
         except Exception as e:
             log_exception(f"Error en {self._name}")
-            self.failed.emit(str(e))
+            try:
+                self.failed.emit(str(e))
+            except RuntimeError:
+                pass
             return
-        self.done.emit(result)
+        try:
+            self.done.emit(result)
+        except RuntimeError:
+            pass

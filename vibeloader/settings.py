@@ -1,8 +1,6 @@
 """Persistencia en QSettings: carpetas por formato."""
 import os
 
-from PySide6.QtCore import QSettings
-
 from .config import (
     PRESET_CAR,
     PRESET_CURSOS,
@@ -31,7 +29,7 @@ def suggested_default_dirs():
     }
 
 
-def load_default_dirs_from_settings(settings: QSettings):
+def load_default_dirs_from_settings(settings):
     if not settings.value("defaults_configured", False, type=bool):
         return None
     out = {}
@@ -47,7 +45,7 @@ def load_default_dirs_from_settings(settings: QSettings):
     return out
 
 
-def save_default_dirs_to_settings(settings: QSettings, dirs: dict):
+def save_default_dirs_to_settings(settings, dirs: dict):
     settings.setValue("defaults_configured", True)
     for preset, key in SETTINGS_KEYS.items():
         if dirs.get(preset):

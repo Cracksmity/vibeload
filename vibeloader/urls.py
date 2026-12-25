@@ -29,6 +29,7 @@ def _host_is_meta(hostname: str) -> bool:
         "fb.watch",
         "instagram.com",
         "threads.net",
+        "threads.com",
     )
     for suf in meta_suffixes:
         if hostname == suf or hostname.endswith("." + suf):
@@ -51,6 +52,7 @@ SUPPORTED_HOSTS = (
     "facebook.com",
     "fb.watch",
     "threads.net",
+    "threads.com",
     "twitch.tv",
     "soundcloud.com",
     "vimeo.com",
@@ -89,12 +91,15 @@ def is_http_url(url: str) -> bool:
     """URL http(s) con un hostname real (con punto). Sirve para habilitar la descarga."""
     if not url:
         return False
+    u = url.strip()
+    if any(c.isspace() for c in u):
+        return False
     try:
-        p = urlparse(url.strip())
+        p = urlparse(u)
     except ValueError:
         return False
     host = (p.hostname or "").lower()
-    return p.scheme in ("http", "https") and "." in host and " " not in url.strip()
+    return p.scheme in ("http", "https") and "." in host
 
 
 def looks_like_supported_url(url: str) -> bool:

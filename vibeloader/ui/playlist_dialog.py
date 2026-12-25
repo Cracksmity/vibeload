@@ -1,4 +1,6 @@
 """Elegir videos de una lista de reproducción para mandarlos a la cola."""
+import html
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -25,7 +27,7 @@ class PlaylistDialog(QDialog):
         self._entries = entries
 
         layout = QVBoxLayout(self)
-        head = QLabel(f"<b>{title or 'Lista de reproducción'}</b> · {len(entries)} videos")
+        head = QLabel(f"<b>{html.escape(title or 'Lista de reproducción')}</b> · {len(entries)} videos")
         head.setTextFormat(Qt.TextFormat.RichText)
         head.setWordWrap(True)
         layout.addWidget(head)

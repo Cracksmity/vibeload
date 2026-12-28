@@ -4,7 +4,7 @@ import sys
 
 SETTINGS_ORG = "VibeLoader"
 SETTINGS_APP = "VibeLoader"
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.2.1"
 GITHUB_REPO = "Cracksmity/vibeload"
 ICON_PNG_PATH = "assets/icono.png"
 

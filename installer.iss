@@ -23,6 +23,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
@@ -39,3 +41,4 @@ Name: "{autodesktop}\VibeLoader"; Filename: "{app}\VibeLoader.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\VibeLoader.exe"; Description: "Abrir VibeLoader"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\VibeLoader.exe"; Flags: nowait skipifnotsilent

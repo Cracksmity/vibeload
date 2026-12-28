@@ -562,6 +562,7 @@ def check_and_update_ffmpeg_stable(
 # ------------------------------------------------------------
 
 APP_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+_WIN_SETUP_NAME_RE = re.compile(r"^VibeLoader-Setup-[\w.-]+\.exe$")
 
 
 def app_install_dir() -> str | None:
@@ -572,13 +573,81 @@ def app_install_dir() -> str | None:
 
 
 def app_can_self_update() -> bool:
-    """True si VibeLoader corre congelado en Linux dentro de una carpeta escribible por el usuario."""
-    if not sys.platform.startswith("linux") or not is_frozen():
+    """True si VibeLoader puede auto-actualizarse en esta plataforma (Linux en ~/.local o Windows instalado)."""
+    if not is_frozen():
         return False
-    d = app_install_dir()
-    if not d or not os.path.isdir(d):
-        return False
-    return os.access(os.path.dirname(d), os.W_OK)
+    if sys.platform == "win32":
+        return True
+    if sys.platform.startswith("linux"):
+        d = app_install_dir()
+        return bool(d and os.path.isdir(d) and os.access(os.path.dirname(d), os.W_OK))
+    return False
+
+
+def app_updates_dir() -> str:
+    return os.path.join(app_data_dir(), "updates")
+
+
+def cleanup_old_installers(dest_dir: str | None = None):
+    """Borra instaladores previos o descargas parciales de actualizaciones en Windows."""
+    base = dest_dir or app_updates_dir()
+    if not os.path.isdir(base):
+        return
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        if name.endswith(".part") or _WIN_SETUP_NAME_RE.match(name):
+            try:
+                os.remove(os.path.join(base, name))
+            except OSError:
+                pass
+
+
+def download_windows_app_update(
+    update_info: dict,
+    dest_dir: str | None = None,
+    *,
+    progress=None,
+    is_cancelled=lambda: False,
+) -> str:
+    """Descarga VibeLoader-Setup-*.exe, verifica su SHA-256 y devuelve la ruta lista para ejecutar."""
+    asset = update_info.get("asset")
+    expected = update_info.get("sha256")
+    if not asset or not asset.get("browser_download_url"):
+        raise RuntimeError("Esta versión no incluye un instalador para Windows.")
+    if not expected:
+        raise RuntimeError("No se encontró SHA-256 para verificar la actualización; se cancela por seguridad.")
+    asset_name = os.path.basename(str(asset.get("name") or ""))
+    if not _WIN_SETUP_NAME_RE.match(asset_name):
+        raise RuntimeError(f"Nombre de instalador no válido: {asset_name}")
+
+    base = dest_dir or app_updates_dir()
+    os.makedirs(base, exist_ok=True)
+    cleanup_old_installers(base)
+    final_path = os.path.join(base, asset_name)
+    tmp_path = final_path + f".{os.getpid()}.part"
+    try:
+        _download_file_verified(
+            asset["browser_download_url"],
+            tmp_path,
+            expected,
+            total=int(asset.get("size") or 0),
+            max_bytes=MAX_APP_ARCHIVE_BYTES,
+            progress=progress,
+            is_cancelled=is_cancelled,
+            cancel_msg="Actualización de VibeLoader cancelada.",
+            label="VibeLoader",
+        )
+        os.replace(tmp_path, final_path)
+        return final_path
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _pick_app_asset(assets: list, platform_name: str, arch: str | None = None) -> dict | None:

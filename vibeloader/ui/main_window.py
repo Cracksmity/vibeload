@@ -223,6 +223,10 @@ class MainWindow(QMainWindow):
         ):
             QTimer.singleShot(6000, lambda: self._check_ffmpeg_stable_update(manual=False))
 
+        # Limpia instaladores previos descargados tras actualizar en Windows
+        if sys.platform == "win32":
+            updater.cleanup_old_installers()
+
         # VibeLoader al día vía GitHub Releases (una vez por día, en versión instalada)
         if (
             is_frozen()
@@ -1034,12 +1038,19 @@ class MainWindow(QMainWindow):
             return
         if self._app_update_task is not None:
             return
-        install_dir = updater.app_install_dir()
-        if not install_dir:
+        is_win = sys.platform == "win32"
+        install_dir = None if is_win else updater.app_install_dir()
+        if not is_win and not install_dir:
             return
 
         def work(task):
             task.emit_log(f"⬇️ Descargando VibeLoader {info['version']}…")
+            if is_win:
+                return updater.download_windows_app_update(
+                    info,
+                    progress=task.emit_progress,
+                    is_cancelled=task.cancel_event.is_set,
+                )
             return updater.install_linux_app_update(
                 info,
                 install_dir,
@@ -1060,9 +1071,24 @@ class MainWindow(QMainWindow):
                     closable=False,
                 )
 
-        def on_done(ver):
+        def on_done(result):
             self._app_update_task = None
-            self._log_to_advanced(f"✅ VibeLoader {ver} instalado. Reiniciando…")
+            if is_win:
+                installer_path = str(result)
+                self._log_to_advanced(f"✅ Instalador de VibeLoader {info['version']} verificado. Aplicando actualización…")
+                self.settings.sync()
+                args = ["/SILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]
+                if QProcess.startDetached(installer_path, args)[0]:
+                    self.close()
+                else:
+                    self.banner.show_message(
+                        "No se pudo iniciar el instalador descargado.",
+                        kind="error",
+                        button="Reintentar",
+                        action=lambda i=info: self._install_app_update(i),
+                    )
+                return
+            self._log_to_advanced(f"✅ VibeLoader {result} instalado. Reiniciando…")
             self._restart_app(executable=os.path.join(install_dir, "VibeLoader"))
 
         def on_failed(msg):

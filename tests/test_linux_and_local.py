@@ -454,3 +454,80 @@ def test_app_cli_version_flag(capsys):
     out = capsys.readouterr().out
     assert "VibeLoader" in out and "yt-dlp" in out
     assert _handle_cli_flags(["vibeloader"]) is False
+
+
+def test_windows_app_self_update_checks_and_downloads_verified_setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    monkeypatch.setattr(updater, "is_frozen", lambda: False)
+    assert updater.app_can_self_update() is False
+    monkeypatch.setattr(updater, "is_frozen", lambda: True)
+    assert updater.app_can_self_update() is True
+
+    setup_bytes = b"MZ-FAKE-INNO-INSTALLER"
+    good_sha = hashlib.sha256(setup_bytes).hexdigest()
+    other_sha = "b" * 64
+    sums_txt = f"{other_sha}  VibeLoader-linux-x86_64.tar.gz\n{good_sha}  VibeLoader-Setup-4.3.0.exe\n"
+
+    release = {
+        "tag_name": "v4.3.0",
+        "html_url": "https://github.com/Cracksmity/vibeload/releases/tag/v4.3.0",
+        "assets": [
+            {
+                "name": "VibeLoader-linux-x86_64.tar.gz",
+                "size": 100,
+                "browser_download_url": "https://example.com/VibeLoader-linux-x86_64.tar.gz",
+            },
+            {
+                "name": "VibeLoader-Setup-4.3.0.exe",
+                "size": len(setup_bytes),
+                "browser_download_url": "https://example.com/VibeLoader-Setup-4.3.0.exe",
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://example.com/SHA256SUMS.txt",
+            },
+        ],
+    }
+
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda req, **_kw: _FakeResp(
+            sums_txt.encode("utf-8")
+            if "SHA256SUMS" in (req.full_url if hasattr(req, "full_url") else str(req))
+            else setup_bytes
+        ),
+    )
+
+    upd = updater.check_app_update("4.2.1", platform_name="win32", release_data=release)
+    assert upd is not None
+    assert upd["asset"]["name"] == "VibeLoader-Setup-4.3.0.exe"
+    assert upd["sha256"] == good_sha
+
+    updates_dir = tmp_path / "updates"
+    updates_dir.mkdir()
+    old_setup = updates_dir / "VibeLoader-Setup-4.1.0.exe"
+    old_setup.write_bytes(b"old")
+
+    # Rechaza SHA incorrecto sin dejar archivos .part.
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        updater.download_windows_app_update(
+            {**upd, "sha256": "0" * 64}, dest_dir=str(updates_dir)
+        )
+    assert not list(updates_dir.glob("*.part"))
+
+    # Rechaza nombre de instalador sospechoso.
+    with pytest.raises(RuntimeError, match="Nombre de instalador"):
+        updater.download_windows_app_update(
+            {**upd, "asset": {**upd["asset"], "name": "evil.bat"}}, dest_dir=str(updates_dir)
+        )
+
+    # Descarga verificada limpia el instalador anterior y guarda el nuevo.
+    path = updater.download_windows_app_update(upd, dest_dir=str(updates_dir))
+    assert os.path.basename(path) == "VibeLoader-Setup-4.3.0.exe"
+    assert open(path, "rb").read() == setup_bytes
+    assert not old_setup.exists()
+
+    updater.cleanup_old_installers(str(updates_dir))
+    assert not os.path.exists(path)
+

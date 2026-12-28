@@ -147,7 +147,7 @@ El `.exe` no incluye ffmpeg: lo ofrece descargar la primera vez.
 
 ## 🐧 Instalación en Linux Mint / Ubuntu
 
-Al publicar un tag `v*` (o ejecutar el workflow manualmente), `.github/workflows/release-linux.yml` compila `VibeLoader-linux-x86_64.tar.gz` + `SHA256SUMS.txt` en `ubuntu-22.04` (compatible con Linux Mint 21 y 22) y los adjunta al Release de GitHub.
+Al publicar un tag `v*` (o ejecutar el workflow manualmente), `.github/workflows/release.yml` compila en paralelo **Linux (`ubuntu-22.04`, compatible con Linux Mint 21 y 22)** y **Windows (`VibeLoader-Setup-<versión>.exe`)** y publica ambos instaladores con su `SHA256SUMS.txt` en GitHub Releases.
 
 Para instalarlo una sola vez en espacio de usuario (`~/.local/share/VibeLoader`, sin pedir `sudo` para actualizar después):
 
@@ -162,7 +162,7 @@ chmod +x scripts/install_linux.sh
 - `--from-archive RUTA`: instala desde un `.tar.gz` ya descargado.
 - `--uninstall`: desinstala la app sin tocar tus descargas.
 
-Una vez instalada, **VibeLoader actualiza automáticamente** `yt-dlp` (diario), `ffmpeg` (al salir nuevas versiones estables de BtbN) y la propia app desde GitHub Releases con un clic en *Actualizar y reiniciar*.
+Tanto en **Linux** como en **Windows**, VibeLoader actualiza automáticamente `yt-dlp` (diario), `ffmpeg` (al salir nuevas versiones estables de BtbN) y la propia app desde GitHub Releases con un clic en *Actualizar y reiniciar*.
 
 ---
 

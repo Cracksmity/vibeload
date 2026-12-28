@@ -157,8 +157,12 @@ def test_trim_srt_text_and_file(tmp_path):
 
 
 def test_detect_cookie_browser_requires_firefox_cookies_and_finds_brave(tmp_path, monkeypatch):
+    import sys
+
+    from vibeloader import browsers
     from vibeloader.browsers import detect_cookie_browser
 
+    monkeypatch.setattr(browsers.sys, "platform", "win32")
     appdata = tmp_path / "roaming"
     local = tmp_path / "local"
     monkeypatch.setenv("APPDATA", str(appdata))
@@ -172,6 +176,7 @@ def test_detect_cookie_browser_requires_firefox_cookies_and_finds_brave(tmp_path
     # Con cookies.sqlite en Firefox → Firefox tiene prioridad.
     (appdata / "Mozilla" / "Firefox" / "Profiles" / "empty.default" / "cookies.sqlite").write_bytes(b"")
     assert detect_cookie_browser() == "firefox"
+    assert sys.platform  # mantiene lint limpio
 
 
 def test_folder_snapshot_never_touches_preexisting_files(tmp_path):

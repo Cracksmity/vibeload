@@ -29,10 +29,18 @@ def test_pick_ffmpeg_asset_prefers_newest_stable():
         {"name": "ffmpeg-n8.1-latest-win64-gpl-8.1.zip"},
         {"name": "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"},
         {"name": "ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip"},
+        {"name": "ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"},
         {"name": "ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz"},
+        {"name": "ffmpeg-master-latest-linux64-gpl.tar.xz"},
     ]
-    assert updater.pick_ffmpeg_asset(assets)["name"] == "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"
-    assert updater.pick_ffmpeg_asset(assets[:1])["name"] == "ffmpeg-master-latest-win64-gpl.zip"
+    assert updater.pick_ffmpeg_asset(assets, platform_name="win32")["name"] == "ffmpeg-n9.0-latest-win64-gpl-9.0.zip"
+    assert updater.pick_ffmpeg_asset(assets[:1], platform_name="win32")["name"] == "ffmpeg-master-latest-win64-gpl.zip"
+    assert updater.pick_ffmpeg_asset(assets, platform_name="linux", arch="x86_64")["name"] == (
+        "ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz"
+    )
+    assert updater.pick_ffmpeg_asset(assets[-1:], platform_name="linux", arch="x86_64")["name"] == (
+        "ffmpeg-master-latest-linux64-gpl.tar.xz"
+    )
 
 
 def _make_overlay(tmp_path, version):

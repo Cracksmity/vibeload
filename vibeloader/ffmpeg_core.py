@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from .errors import FfmpegError, TargetSizeTooSmallError, UserCancelledError
 from .tools import ffmpeg_exe, ffprobe_exe, no_window_flags
-from .utils import trim_srt_file
+from .utils import format_file_size, trim_srt_file
 
 # ============================================================
 # PERFILES
@@ -82,6 +82,34 @@ FFMPEG_PROFILE_TARGET = FfmpegProfile(
     max_short=1080,
     h264_profile="main",
     h264_level="4.0",
+    copy_profiles=("Constrained Baseline", "Baseline", "Main", "High"),
+    copy_max_level=40,
+)
+
+# Video compatible (hasta 1080p) para archivos locales.
+FFMPEG_PROFILE_MAX = FfmpegProfile(
+    nice_name="Video compatible (hasta 1080p)",
+    max_long=1920,
+    max_short=1080,
+    fps_cap=60.0,
+    crf=22,
+    h264_profile="main",
+    h264_level="4.1",
+    audio_bitrate="192k",
+    copy_profiles=("Constrained Baseline", "Baseline", "Main", "High"),
+    copy_max_level=41,
+)
+
+# Compatible 720p para archivos locales.
+FFMPEG_PROFILE_DIRECTO = FfmpegProfile(
+    nice_name="Compatible 720p",
+    max_long=1280,
+    max_short=720,
+    fps_cap=30.0,
+    crf=23,
+    h264_profile="main",
+    h264_level="4.0",
+    audio_bitrate="128k",
     copy_profiles=("Constrained Baseline", "Baseline", "Main", "High"),
     copy_max_level=40,
 )
@@ -729,7 +757,10 @@ def _describe(plan: ConversionPlan, encoder: str | None) -> str:
     if plan.video_copy and plan.audio_copy:
         return "⚡ La fuente ya es compatible: se copia sin recodificar (remux)."
     parts = []
-    parts.append("video copiado sin recodificar" if plan.video_copy else f"video con {encoder_label(encoder)}")
+    if plan.video_copy:
+        parts.append("video copiado sin recodificar")
+    elif encoder:
+        parts.append(f"video con {encoder_label(encoder)}")
     parts.append("audio copiado" if plan.audio_copy else "audio a AAC")
     extra = []
     if plan.dims and not plan.video_copy:
@@ -737,6 +768,84 @@ def _describe(plan: ConversionPlan, encoder: str | None) -> str:
     if plan.fps_str and not plan.video_copy:
         extra.append(f"{plan.fps_str} fps")
     return "🎬 " + ", ".join(parts) + (f" ({', '.join(extra)})" if extra else "")
+
+
+def build_mp3_cmd(src, dst, *, clip=None, bitrate: str = "192k") -> list:
+    cmd = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y"]
+    s, e = clip if clip else (None, None)
+    if s:
+        cmd += ["-ss", f"{s:.3f}"]
+    cmd += ["-i", src]
+    if e is not None:
+        cmd += ["-t", f"{e - (s or 0):.3f}"]
+    cmd += ["-vn", "-map", "0:a:0", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", bitrate, "-id3v2_version", "3", dst]
+    return cmd
+
+
+def convert_to_mp3(
+    src,
+    dst,
+    *,
+    clip=None,
+    bitrate: str = "192k",
+    logger=print,
+    emit_progress=None,
+    cancel_event=None,
+    proc_holder=None,
+    pct_lo=0,
+    pct_hi=100,
+):
+    """Extrae o convierte la pista de audio de src a MP3."""
+    logger("🎵 Convirtiendo audio a MP3…")
+    info = probe_media(src)
+    if not info.has_audio:
+        raise FfmpegError("FFmpeg falló: el archivo no tiene pista de audio.")
+    duration = info.duration
+    if clip:
+        s, e = clip
+        end = e if e is not None else (duration or 0)
+        duration = max(0.0, end - (s or 0)) or duration
+    cmd = build_mp3_cmd(src, dst, clip=clip, bitrate=bitrate)
+    run_ffmpeg_cmd(
+        cmd,
+        duration,
+        logger=logger,
+        emit_progress=emit_progress,
+        cancel_event=cancel_event,
+        proc_holder=proc_holder,
+        pct_lo=pct_lo,
+        pct_hi=pct_hi,
+        label="Convirtiendo a MP3",
+    )
+    logger("✅ Audio MP3 listo.")
+
+
+def local_media_summary(path: str) -> dict:
+    """Resumen rápido de un archivo local (con ffprobe) para mostrar la vista previa."""
+    info = probe_media(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = None
+    parts = ["Archivo de video" if info.has_video else ("Archivo de audio" if info.has_audio else "Archivo local")]
+    if info.has_video and info.width and info.height:
+        parts.append(f"{info.width}×{info.height}")
+    sz = format_file_size(size) if size is not None else ""
+    if sz:
+        parts.append(sz)
+    return {
+        "url": path,
+        "title": os.path.basename(path),
+        "channel": " · ".join(parts),
+        "duration": info.duration,
+        "thumbnail": "",
+        "thumbnail_urls": [],
+        "is_playlist": False,
+        "playlist_count": 0,
+        "is_local": True,
+        "has_video": info.has_video,
+        "has_audio": info.has_audio,
+    }
 
 
 def convert(
@@ -780,7 +889,7 @@ def convert(
         return _convert_target_size(src, dst, profile, info, clip, duration, target_mb, pct_lo, pct_hi, kw)
 
     plan = plan_conversion(profile, info, clip)
-    encoder = None if plan.video_copy else pick_encoder(profile.codec, encoder_mode)
+    encoder = None if (plan.video_copy or not info.has_video) else pick_encoder(profile.codec, encoder_mode)
     logger(_describe(plan, encoder))
     subs = kw.pop("subtitles")
     cmd = build_convert_cmd(src, dst, profile, plan, info, encoder=encoder, clip=clip, subtitles=subs)

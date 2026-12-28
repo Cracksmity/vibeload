@@ -24,6 +24,7 @@ from ..browsers import browser_display_name, detect_cookie_browser
 from ..config import (
     ADVANCED_PRESETS,
     APP_VERSION,
+    ICON_PNG_PATH,
     PRESET_MAX,
     SETTINGS_APP,
     SETTINGS_ORG,
@@ -47,7 +48,7 @@ from ..settings import (
     save_default_dirs_to_settings,
     suggested_default_dirs,
 )
-from ..tools import ffmpeg_available, ffmpeg_path, ffprobe_path, local_ffmpeg_dir
+from ..tools import ffmpeg_available, ffmpeg_path, ffprobe_path, local_ffmpeg_dir, using_local_ffmpeg
 from ..utils import windows_safe_video_name
 from ..ytdlp_core import fetch_metadata, ytdlp_version
 from .advanced_view import AdvancedView
@@ -67,7 +68,7 @@ from .win_integration import (
     style_title_bar,
 )
 
-THEME_MODES = (("system", "Automático (como Windows)"), ("dark", "Oscuro"), ("light", "Claro"))
+THEME_MODES = (("system", "Automático (como el sistema)"), ("dark", "Oscuro"), ("light", "Claro"))
 WAIT_RETRY_MS = 120_000
 FINISHED_STATES = ("listo", "error", "cancelado", "lista")
 
@@ -81,7 +82,10 @@ class MainWindow(QMainWindow):
         self.settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
         self.setWindowTitle("VibeLoader")
         self.setMinimumSize(720, 540)
-        self.setWindowIcon(QIcon(resource_path("assets/icono.ico")))
+        icon_path = resource_path("assets/icono.ico" if sys.platform == "win32" else ICON_PNG_PATH)
+        if not os.path.isfile(icon_path):
+            icon_path = resource_path("assets/icono.ico")
+        self.setWindowIcon(QIcon(icon_path))
         geom = self.settings.value("window_geometry")
         if geom is None or not self.restoreGeometry(geom):
             self.resize(860, 640)
@@ -109,6 +113,7 @@ class MainWindow(QMainWindow):
         self._retiring = set()
         self._ffmpeg_task = None
         self._update_task = None
+        self._app_update_task = None
         self._shown_once = False
         self._hw_label = ""
         self._wait_retry = QTimer(self)
@@ -210,6 +215,22 @@ class MainWindow(QMainWindow):
         ):
             QTimer.singleShot(3000, lambda: self._update_ytdlp(manual=False))
 
+        # ffmpeg estable al día (una vez por semana, solo si VibeLoader gestiona su propio ffmpeg)
+        if (
+            using_local_ffmpeg()
+            and self.settings.value("auto_update_ffmpeg", True, type=bool)
+            and updater.should_check_now(self.settings.value("ffmpeg_last_check", 0.0, type=float), interval_hours=168)
+        ):
+            QTimer.singleShot(6000, lambda: self._check_ffmpeg_stable_update(manual=False))
+
+        # VibeLoader al día vía GitHub Releases (una vez por día, en versión instalada)
+        if (
+            is_frozen()
+            and self.settings.value("auto_update_app", True, type=bool)
+            and updater.should_check_now(self.settings.value("app_last_check", 0.0, type=float))
+        ):
+            QTimer.singleShot(9000, lambda: self._check_app_update(manual=False))
+
         # Vista inicial
         last_view = str(self.settings.value("last_view", "simple"))
         if self._pending_first_run or last_view != "advanced":
@@ -244,6 +265,11 @@ class MainWindow(QMainWindow):
         self.auto_update_act.toggled.connect(lambda on: self.settings.setValue("auto_update_ytdlp", bool(on)))
         menu.addAction(self.auto_update_act)
         self.ffmpeg_act = menu.addAction("Instalar ffmpeg", self._install_ffmpeg)
+        self.auto_ffmpeg_act = QAction("Actualizar ffmpeg (versiones estables)", self, checkable=True)
+        self.auto_ffmpeg_act.setChecked(self.settings.value("auto_update_ffmpeg", True, type=bool))
+        self.auto_ffmpeg_act.toggled.connect(lambda on: self.settings.setValue("auto_update_ffmpeg", bool(on)))
+        menu.addAction(self.auto_ffmpeg_act)
+        menu.addAction("Buscar actualización de VibeLoader", lambda: self._check_app_update(manual=True))
         menu.addSeparator()
         menu.addAction("Abrir carpeta de registros", self._open_log_folder)
         menu.addAction("Acerca de VibeLoader", self._show_about)
@@ -777,12 +803,43 @@ class MainWindow(QMainWindow):
     def _show_ffmpeg_banner(self):
         self.banner.show_message(
             "Falta ffmpeg, el componente que une y convierte los videos. Se descarga una vez "
-            "(unos 185 MB) a la carpeta de VibeLoader, sin tocar el sistema.",
+            "a la carpeta de VibeLoader, sin tocar el sistema.",
             kind="warn",
             button="Instalar ffmpeg",
             action=self._install_ffmpeg,
             closable=False,
         )
+
+    def _check_ffmpeg_stable_update(self, manual: bool = False):
+        if self._job_running or self._ffmpeg_task is not None:
+            return
+
+        def work(task):
+            log = task.emit_log if manual else append_log_file
+            return updater.check_and_update_ffmpeg_stable(
+                local_ffmpeg_dir(),
+                current_version_line=ffmpeg_version(),
+                is_cancelled=task.cancel_event.is_set,
+                logger=log,
+            )
+
+        def on_done(new_ver):
+            self._ffmpeg_task = None
+            self.settings.setValue("ffmpeg_last_check", time.time())
+            if new_ver:
+                self._log_to_advanced(f"✅ ffmpeg actualizado automáticamente a la versión estable {new_ver}.")
+                self._log_to_advanced(f"   {ffmpeg_version()}")
+                self.banner.show_message(f"ffmpeg actualizado a la versión estable {new_ver}.", kind="ok")
+                QTimer.singleShot(6000, self.banner.hide)
+                self._refresh_tools_status()
+                reset_hw_cache()
+                self._detect_hw_encoder()
+
+        def on_failed(msg):
+            self._ffmpeg_task = None
+            append_log_file("⚠️ No se pudo comprobar actualización de ffmpeg: " + msg)
+
+        self._ffmpeg_task = self._run_task(work, "actualización estable de ffmpeg", on_done, on_failed)
 
     def _install_ffmpeg(self):
         if self._job_running:
@@ -814,6 +871,7 @@ class MainWindow(QMainWindow):
 
         def on_done(name):
             self._ffmpeg_task = None
+            self.settings.setValue("ffmpeg_last_check", time.time())
             self._log_to_advanced(f"✅ ffmpeg instalado ({name}) en {local_ffmpeg_dir()}")
             self._log_to_advanced(f"   {ffmpeg_version()}")
             self.banner.show_message("ffmpeg quedó instalado. Ya puedes descargar.", kind="ok")
@@ -919,13 +977,129 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(8000, self.banner.hide)
         return True
 
-    def _restart_app(self):
+    # ---------- Actualización de VibeLoader ----------
+    def _check_app_update(self, manual: bool = False):
+        if self._app_update_task is not None:
+            if manual:
+                self.banner.show_message("Ya se está buscando una actualización de VibeLoader…")
+            return
+        if manual:
+            self.banner.show_message("Buscando una nueva versión de VibeLoader…", closable=False)
+
+        def work(_task):
+            return updater.check_app_update(APP_VERSION)
+
+        def on_done(info):
+            self._app_update_task = None
+            self.settings.setValue("app_last_check", time.time())
+            if not info:
+                if manual:
+                    self.banner.show_message(f"VibeLoader {APP_VERSION} está al día.", kind="ok")
+                    QTimer.singleShot(5000, self.banner.hide)
+                return
+            ver = info["version"]
+            if updater.app_can_self_update() and info.get("asset") and info.get("sha256"):
+                self.banner.show_message(
+                    f"Hay una nueva versión de VibeLoader ({ver}).",
+                    kind="info",
+                    button="Actualizar y reiniciar",
+                    action=lambda i=info: self._install_app_update(i),
+                )
+            elif info.get("html_url"):
+                self.banner.show_message(
+                    f"Hay una nueva versión de VibeLoader ({ver}).",
+                    kind="info",
+                    button="Ver descarga",
+                    action=lambda u=info["html_url"]: QDesktopServices.openUrl(QUrl(u)),
+                )
+            elif manual:
+                self.banner.show_message(f"Hay una nueva versión ({ver}) publicada en GitHub.", kind="info")
+
+        def on_failed(msg):
+            self._app_update_task = None
+            append_log_file("⚠️ No se pudo comprobar actualización de VibeLoader: " + msg)
+            if manual:
+                self.banner.show_message(
+                    "No se pudo comprobar si hay actualizaciones. Revisa tu conexión.",
+                    kind="error",
+                    button="Reintentar",
+                    action=lambda: self._check_app_update(manual=True),
+                )
+
+        self._app_update_task = self._run_task(work, "comprobación de VibeLoader", on_done, on_failed)
+
+    def _install_app_update(self, info: dict):
         if self._job_running or self._ffmpeg_task is not None or self._update_task is not None:
+            self.banner.show_message("Espera a que termine la tarea en curso para actualizar VibeLoader.")
+            return
+        if self._app_update_task is not None:
+            return
+        install_dir = updater.app_install_dir()
+        if not install_dir:
+            return
+
+        def work(task):
+            task.emit_log(f"⬇️ Descargando VibeLoader {info['version']}…")
+            return updater.install_linux_app_update(
+                info,
+                install_dir,
+                progress=task.emit_progress,
+                is_cancelled=task.cancel_event.is_set,
+            )
+
+        def cancel():
+            if self._app_update_task is not None:
+                self._app_update_task.cancel_event.set()
+
+        def on_progress(done, total):
+            if total:
+                self.banner.show_message(
+                    f"Descargando VibeLoader {info['version']}… {done >> 20} de {total >> 20} MB",
+                    button="Cancelar",
+                    action=cancel,
+                    closable=False,
+                )
+
+        def on_done(ver):
+            self._app_update_task = None
+            self._log_to_advanced(f"✅ VibeLoader {ver} instalado. Reiniciando…")
+            self._restart_app(executable=os.path.join(install_dir, "VibeLoader"))
+
+        def on_failed(msg):
+            task = self._app_update_task
+            self._app_update_task = None
+            self._log_to_advanced("❌ No se pudo actualizar VibeLoader: " + msg)
+            if task is not None and task.cancel_event.is_set():
+                self.banner.hide()
+            else:
+                self.banner.show_message(
+                    f"No se pudo actualizar VibeLoader: {msg}",
+                    kind="error",
+                    button="Reintentar",
+                    action=lambda i=info: self._install_app_update(i),
+                )
+
+        self.banner.show_message(
+            f"Preparando actualización a VibeLoader {info['version']}…",
+            button="Cancelar",
+            action=cancel,
+            closable=False,
+        )
+        self._app_update_task = self._run_task(work, "actualización de VibeLoader", on_done, on_failed, on_progress)
+
+    def _restart_app(self, executable: str | None = None):
+        if (
+            self._job_running
+            or self._ffmpeg_task is not None
+            or self._update_task is not None
+            or self._app_update_task is not None
+        ):
             self.banner.show_message("Espera a que termine la tarea en curso para reiniciar.")
             return
         self.settings.sync()
+        exe = executable or sys.executable
         args = sys.argv[1:] if is_frozen() else [os.path.abspath(sys.argv[0]), *sys.argv[1:]]
-        if QProcess.startDetached(sys.executable, args)[0]:
+        if QProcess.startDetached(exe, args)[0]:
             self.close()
 
     # ---------- Cierre ----------
@@ -938,6 +1112,8 @@ class MainWindow(QMainWindow):
             busy_parts.append("la instalación de ffmpeg")
         if self._update_task is not None:
             busy_parts.append("una actualización del motor de descargas")
+        if self._app_update_task is not None:
+            busy_parts.append("la actualización de VibeLoader")
         if busy_parts:
             r = QMessageBox.question(
                 self,
@@ -952,6 +1128,8 @@ class MainWindow(QMainWindow):
             self._cancel_all()
             if self._ffmpeg_task is not None:
                 self._ffmpeg_task.cancel_event.set()
+            if self._app_update_task is not None:
+                self._app_update_task.cancel_event.set()
         self._cancel_wait_retry()
         self.simple_view.shutdown()
         if self.tray and self.tray.isVisible():
@@ -964,6 +1142,8 @@ class MainWindow(QMainWindow):
             self._ffmpeg_task.join(timeout=2.0)
         if self._update_task is not None:
             self._update_task.join(timeout=2.0)
+        if self._app_update_task is not None:
+            self._app_update_task.join(timeout=2.0)
         stopped = self._stop_thread(self.thread, 15000) if self._job_running else True
         for thread, _worker in list(self._retiring):
             stopped = self._stop_thread(thread, 3000) and stopped

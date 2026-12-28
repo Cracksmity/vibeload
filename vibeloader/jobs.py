@@ -18,18 +18,30 @@ from .config import (
     PRESET_TAMANO,
     PRESET_WHATSAPP,
 )
-from .errors import PlaylistNotSupportedError, UserCancelledError
+from .errors import FfmpegError, PlaylistNotSupportedError, UserCancelledError
 from .ffmpeg_core import (
     FFMPEG_PROFILE_CAR,
     FFMPEG_PROFILE_CURSOS,
+    FFMPEG_PROFILE_DIRECTO,
+    FFMPEG_PROFILE_MAX,
     FFMPEG_PROFILE_TARGET,
     FFMPEG_PROFILE_WHATSAPP,
     can_embed_subtitles,
     convert,
+    convert_to_mp3,
     embed_subtitles,
+    probe_media,
 )
 from .logs import log_exception
-from .utils import FolderSnapshot, pick_auto_output_path, pick_id_output_path, remove_files, trim_srt_file
+from .urls import extract_local_path
+from .utils import (
+    FolderSnapshot,
+    pick_auto_output_path,
+    pick_id_output_path,
+    pick_local_output_path,
+    remove_files,
+    trim_srt_file,
+)
 from .ytdlp_core import (
     SPEC_CONVERT_SOURCE,
     SPEC_CONVERT_SOURCE_1080,
@@ -39,7 +51,18 @@ from .ytdlp_core import (
     clip_seconds,
     download,
     download_subtitles,
+    validate_clip_against_duration,
 )
+
+# Perfiles para convertir archivos locales que ya están en la PC.
+LOCAL_VIDEO_PROFILES = {
+    PRESET_MAX: (FFMPEG_PROFILE_MAX, "✨ Listo. Video convertido a MP4 compatible."),
+    PRESET_DIRECTO: (FFMPEG_PROFILE_DIRECTO, "✨ Listo. Video convertido a 720p compatible."),
+    PRESET_WHATSAPP: (FFMPEG_PROFILE_WHATSAPP, "✨ Listo. Compatible con WhatsApp."),
+    PRESET_CAR: (FFMPEG_PROFILE_CAR, "✨ Listo. Compatible con autoestéreos."),
+    PRESET_CURSOS: (FFMPEG_PROFILE_CURSOS, "✨ Listo. Video comprimido en H.265."),
+    PRESET_TAMANO: (FFMPEG_PROFILE_TARGET, "✨ Listo. Video comprimido al tamaño pedido."),
+}
 
 # Presets que bajan una fuente y la procesan con ffmpeg:
 # (perfil, fuente, nombre de salida, mensaje final)
@@ -293,17 +316,76 @@ class JobRunner:
         self._logger(done_msg)
         return res.path, res.info.get("title") or ""
 
+    def _run_local(self, src_path: str):
+        info = probe_media(src_path)
+        validate_clip_against_duration(self.start_time, self.end_time, info.duration)
+        clip = clip_seconds(self.start_time, self.end_time)
+        title = os.path.splitext(os.path.basename(src_path))[0]
+
+        if self.preset == PRESET_MP3:
+            output_file = pick_local_output_path(self.carpeta_salida, src_path, ext=".mp3")
+            tmp_output = os.path.splitext(output_file)[0] + ".vlout.temp.mp3"
+            self._partial_outputs.append(tmp_output)
+            self._set_phase(PHASE_CONVERTING)
+            convert_to_mp3(
+                src_path,
+                tmp_output,
+                clip=clip,
+                logger=self._logger,
+                emit_progress=self._emit_progress,
+                cancel_event=self._cancel_event,
+                proc_holder=self._proc_holder,
+                pct_lo=0,
+                pct_hi=99,
+            )
+            os.replace(tmp_output, output_file)
+            self._logger(f"💾 Guardado: {output_file}")
+            self._logger("✨ Listo. Audio convertido a MP3.")
+            return output_file, title
+
+        if self.preset not in LOCAL_VIDEO_PROFILES:
+            raise ValueError(f"Preset no reconocido: {self.preset}")
+        if not info.has_video:
+            raise FfmpegError("Este archivo es solo audio; elige «Solo audio (MP3)» para convertirlo.")
+
+        profile, done_msg = LOCAL_VIDEO_PROFILES[self.preset]
+        output_file = pick_local_output_path(self.carpeta_salida, src_path, ext=".mp4")
+        tmp_output = os.path.splitext(output_file)[0] + ".vlout.temp.mp4"
+        self._partial_outputs.append(tmp_output)
+        self._set_phase(PHASE_CONVERTING)
+        convert(
+            src_path,
+            tmp_output,
+            profile,
+            clip=clip,
+            encoder_mode=self.options.encoder_mode,
+            target_mb=self.options.target_mb if self.preset == PRESET_TAMANO else None,
+            logger=self._logger,
+            emit_progress=self._emit_progress,
+            cancel_event=self._cancel_event,
+            proc_holder=self._proc_holder,
+            pct_lo=0,
+            pct_hi=99,
+        )
+        os.replace(tmp_output, output_file)
+        self._logger(f"💾 Guardado: {output_file}")
+        self._logger(done_msg)
+        return output_file, title
+
     def run(self):
         snapshot = None
         try:
-            self._logger("🌐 URL: " + self.url)
+            local_src = extract_local_path(self.url)
+            self._logger(("📂 Archivo: " if local_src else "🌐 URL: ") + (local_src or self.url))
             self._logger("📁 Carpeta: " + self.carpeta_salida)
             self._logger(f"🎚 Modo: {self.preset}")
             self._emit_progress(0, "Iniciando…")
             os.makedirs(self.carpeta_salida, exist_ok=True)
             snapshot = FolderSnapshot(self.carpeta_salida)
 
-            if self.preset in CONVERT_PRESETS:
+            if local_src:
+                result_path, title = self._run_local(local_src)
+            elif self.preset in CONVERT_PRESETS:
                 result_path, title = self._run_convert()
             elif self.preset in DIRECT_PRESETS:
                 result_path, title = self._run_direct()

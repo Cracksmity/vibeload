@@ -8,7 +8,7 @@
   <a href="brand/BRAND_GUIDELINES.md"><strong>Guía de Marca</strong></a>
 </p>
 
-VibeLoader es una aplicación de escritorio para Windows, escrita en Python, para **descargar y comprimir videos y música**. Usa **yt-dlp** para descargar (YouTube, TikTok, Facebook, Instagram, X y más de 1.800 sitios) y **ffmpeg** para convertir.
+VibeLoader es una aplicación de escritorio para **Windows y Linux** (incluyendo Linux Mint), escrita en Python, para **descargar y convertir videos y música**. Usa **yt-dlp** para descargar (YouTube, TikTok, Facebook, Instagram, X y más de 1.800 sitios) y **ffmpeg** para convertir — tanto enlaces de internet como archivos locales de tu computadora.
 
 Tiene dos vistas, que se cambian con el control *Simple | Avanzado* de la cabecera:
 
@@ -31,7 +31,7 @@ Dos botones grandes y un menú:
 | **Solo audio** | MP3 192 kbps con metadatos y portada. |
 | **Más formatos ▾** | *Para el auto (USB)*, *Compatible 720p (sin convertir)* y *WhatsApp*. |
 
-Además: vista previa con miniatura que reserva su lugar (los botones no se mueven), pegado automático desde el portapapeles con aviso para deshacerlo, arrastrar y soltar enlaces, Enter repite la última elección y una franja fija abajo que muestra el progreso, el resultado (*Abrir* / *Ver en carpeta*) o el error con **un botón que lo resuelve** (reintentar, usar tu sesión del navegador, actualizar el motor de descargas, instalar ffmpeg…).
+Además: botón **Archivo…** (y arrastrar y soltar) para convertir videos o audios que ya tengas en tu PC sin pisar los originales, vista previa con miniatura que reserva su lugar (los botones no se mueven), pegado automático desde el portapapeles con aviso para deshacerlo, Enter repite la última elección y una franja fija abajo que muestra el progreso, el resultado (*Abrir* / *Ver en carpeta*) o el error con **un botón que lo resuelve** (reintentar, usar tu sesión del navegador, actualizar el motor de descargas, instalar ffmpeg…).
 
 ### Avanzado
 
@@ -63,7 +63,7 @@ Y también:
 
 ### Calidad de vida
 
-- Menú **⋯**: tema (automático como Windows, oscuro o claro), carpetas por formato, actualizar el motor de descargas (también automático una vez al día y sin recompilar el `.exe`), instalar ffmpeg y abrir la carpeta de registros.
+- Menú **⋯**: tema (automático como el sistema, oscuro o claro), carpetas por formato, actualizar el motor de descargas (automático una vez al día y sin recompilar), instalar/actualizar `ffmpeg` automáticamente cuando salgan nuevas versiones estables, buscar actualizaciones de VibeLoader vía GitHub Releases y abrir la carpeta de registros.
 - Barra de título del color del tema, progreso en el botón de la barra de tareas y notificación de Windows al terminar si la ventana no está al frente.
 - Avisos dentro de la ventana en lugar de diálogos: falta ffmpeg, hay una actualización lista, etc.
 - **Historial** con *Volver a descargar*.
@@ -142,6 +142,27 @@ Doble clic en **`build_vibeload.bat`**. El script:
 6. Si tienes **Inno Setup** (`winget install JRSoftware.InnoSetup`), crea el instalador `dist\installer\VibeLoader-Setup-<versión>.exe`, que se instala por usuario sin pedir administrador.
 
 El `.exe` no incluye ffmpeg: lo ofrece descargar la primera vez.
+
+---
+
+## 🐧 Instalación en Linux Mint / Ubuntu
+
+Al publicar un tag `v*` (o ejecutar el workflow manualmente), `.github/workflows/release-linux.yml` compila `VibeLoader-linux-x86_64.tar.gz` + `SHA256SUMS.txt` en `ubuntu-22.04` (compatible con Linux Mint 21 y 22) y los adjunta al Release de GitHub.
+
+Para instalarlo una sola vez en espacio de usuario (`~/.local/share/VibeLoader`, sin pedir `sudo` para actualizar después):
+
+```bash
+chmod +x scripts/install_linux.sh
+./scripts/install_linux.sh --light --desktop --with-deno
+```
+
+- `--light`: deja preconfigurado el tema Claro y el Modo Simple.
+- `--desktop`: crea además un acceso directo en el Escritorio (además del Menú de Mint).
+- `--with-deno`: instala Deno para resolver retos JS de YouTube.
+- `--from-archive RUTA`: instala desde un `.tar.gz` ya descargado.
+- `--uninstall`: desinstala la app sin tocar tus descargas.
+
+Una vez instalada, **VibeLoader actualiza automáticamente** `yt-dlp` (diario), `ffmpeg` (al salir nuevas versiones estables de BtbN) y la propia app desde GitHub Releases con un clic en *Actualizar y reiniciar*.
 
 ---
 

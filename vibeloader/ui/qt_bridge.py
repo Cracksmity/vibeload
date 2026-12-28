@@ -3,8 +3,10 @@ import threading
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from ..ffmpeg_core import local_media_summary
 from ..jobs import JobRunner
 from ..logs import log_exception
+from ..urls import extract_local_path
 from ..ytdlp_core import fetch_metadata
 
 
@@ -62,7 +64,11 @@ class MetadataFetcher(QObject):
         if not url or token != self.latest_token:
             return
         try:
-            data = fetch_metadata(url, logger=self.log.emit, cookies_browser=self.cookies_browser)
+            local_path = extract_local_path(url)
+            if local_path:
+                data = local_media_summary(local_path)
+            else:
+                data = fetch_metadata(url, logger=self.log.emit, cookies_browser=self.cookies_browser)
         except Exception as e:
             self.failed.emit(str(e), token)
             return

@@ -117,6 +117,22 @@ def format_duration(seconds) -> str:
     return f"{m}:{sec:02d}"
 
 
+def format_file_size(num_bytes) -> str:
+    try:
+        n = float(num_bytes)
+    except (TypeError, ValueError):
+        return ""
+    if n < 0:
+        return ""
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB".replace(".", ",")
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MB".replace(".", ",")
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{int(n)} B"
+
+
 _WIN_RESERVED_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
     | {f"com{i}" for i in range(1, 10)}
@@ -185,6 +201,25 @@ def pick_auto_output_path(folder: str, title: str, video_id: str, input_path: st
     safe_id = windows_safe_video_name(video_id, max_len=40)
     with_id = _with_suffix_within(safe, f" [{safe_id}]", max_len=max_len)
     return _unique_mp4_path(folder, with_id, input_path, max_len=max_len)
+
+
+def pick_local_output_path(folder: str, src_path: str, ext: str = ".mp4", max_len: int = 160) -> str:
+    """Salida para conversión local: nunca pisa el archivo original ni uno existente."""
+    ext = ext if ext.startswith(".") else "." + ext
+    stem = os.path.splitext(os.path.basename(src_path))[0]
+    safe = windows_safe_video_name(stem, max_len=max_len)
+    candidate = os.path.join(folder, safe + ext)
+    if not os.path.exists(candidate) and not _same_path(candidate, src_path):
+        return candidate
+    conv = os.path.join(folder, _with_suffix_within(safe, " (convertido)", max_len) + ext)
+    if not os.path.exists(conv) and not _same_path(conv, src_path):
+        return conv
+    for n in range(2, 1000):
+        name = _with_suffix_within(safe, f" (convertido {n})", max_len=max_len)
+        candidate = os.path.join(folder, name + ext)
+        if not os.path.exists(candidate) and not _same_path(candidate, src_path):
+            return candidate
+    return candidate
 
 
 _SRT_TIME_RE = re.compile(

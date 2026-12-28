@@ -1,26 +1,55 @@
-"""Integración con Windows: barra de título del color del tema y progreso en la barra de tareas.
+"""Integración con el escritorio: barra de título y barra de tareas en Windows,
+y selección del archivo en el gestor de archivos (Explorer en Windows, Nemo/Freedesktop en Linux).
 
-Todo es opcional: fuera de Windows, o si una llamada falla, no hace nada.
+Todo es opcional: si una llamada falla o el entorno no lo soporta, no hace nada.
 Qt 6 ya no trae QtWinExtras, así que ITaskbarList3 se usa por COM con ctypes.
 """
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
-from ctypes import wintypes
+from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
 
+if IS_WINDOWS:
+    from ctypes import wintypes
+else:
+    wintypes = None
+
 
 def reveal_file_in_explorer(path: str) -> bool:
-    """En Windows abre el Explorador con el archivo exacto seleccionado."""
-    if not IS_WINDOWS or not path or not os.path.isfile(path):
+    """Abre el gestor de archivos con el archivo exacto seleccionado."""
+    if not path or not os.path.isfile(path):
         return False
-    try:
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-        return True
-    except OSError:
-        return False
+    if IS_WINDOWS:
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            return True
+        except OSError:
+            return False
+    if sys.platform.startswith("linux") and shutil.which("dbus-send"):
+        try:
+            uri = Path(os.path.abspath(path)).as_uri()
+            r = subprocess.run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    f"array:string:{uri}",
+                    "string:",
+                ],
+                capture_output=True,
+                timeout=3,
+            )
+            return r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
 
 # DwmSetWindowAttribute
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -54,12 +83,20 @@ def style_title_bar(hwnd: int, dark: bool, caption: str | None = None, text: str
         pass
 
 
-class _GUID(ctypes.Structure):
-    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+if IS_WINDOWS:
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
 
-    def __init__(self, text: str):
-        super().__init__()
-        ctypes.oledll.ole32.CLSIDFromString(text, ctypes.byref(self))
+        def __init__(self, text: str):
+            super().__init__()
+            ctypes.oledll.ole32.CLSIDFromString(text, ctypes.byref(self))
+else:
+    _GUID = None
 
 
 _CLSID_TASKBARLIST = "{56FDF344-FD6D-11d0-958A-006097C9A090}"

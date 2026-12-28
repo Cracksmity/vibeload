@@ -6,8 +6,11 @@ import sys
 
 
 def app_data_dir() -> str:
-    """%LOCALAPPDATA%\\VibeLoader (o ~/VibeLoader fuera de Windows)."""
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    """%LOCALAPPDATA%\\VibeLoader en Windows; $XDG_DATA_HOME/VibeLoader (~/.local/share/VibeLoader) en Linux."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     path = os.path.join(base, "VibeLoader")
     try:
         os.makedirs(path, exist_ok=True)
@@ -21,12 +24,23 @@ def local_ffmpeg_dir() -> str:
     return os.path.join(app_data_dir(), "ffmpeg", "bin")
 
 
+def _exe_name(name: str) -> str:
+    return name + (".exe" if sys.platform == "win32" else "")
+
+
 def _find(name: str) -> str | None:
-    exe = name + (".exe" if sys.platform == "win32" else "")
-    local = os.path.join(local_ffmpeg_dir(), exe)
+    local = os.path.join(local_ffmpeg_dir(), _exe_name(name))
     if os.path.isfile(local):
         return local
     return shutil.which(name)
+
+
+def using_local_ffmpeg() -> bool:
+    """True si ffmpeg y ffprobe están instalados en la carpeta propia de VibeLoader."""
+    d = local_ffmpeg_dir()
+    return os.path.isfile(os.path.join(d, _exe_name("ffmpeg"))) and os.path.isfile(
+        os.path.join(d, _exe_name("ffprobe"))
+    )
 
 
 def ffmpeg_path() -> str | None:

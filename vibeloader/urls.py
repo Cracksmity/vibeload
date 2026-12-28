@@ -1,6 +1,7 @@
-"""Detección de hosts y validación de URLs."""
+"""Detección de hosts, validación de URLs y rutas de archivos locales."""
+import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 def _url_hostname_lower(url: str) -> str:
     try:
@@ -108,3 +109,44 @@ def looks_like_supported_url(url: str) -> bool:
         return False
     host = _url_hostname_lower(url.strip())
     return any(_host_matches(host, d) for d in SUPPORTED_HOSTS)
+
+
+LOCAL_MEDIA_EXTS = (
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".ts", ".m2ts",
+    ".3gp", ".mpg", ".mpeg", ".ogv", ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus",
+    ".aac", ".wma", ".amr",
+)
+
+LOCAL_MEDIA_FILTER = (
+    "Videos y audios (" + " ".join(f"*{ext}" for ext in LOCAL_MEDIA_EXTS) + ");;Todos los archivos (*)"
+)
+
+
+def extract_local_path(text: str) -> str | None:
+    """Si el texto es una ruta local existente (o URI file://), la devuelve normalizada."""
+    if not text:
+        return None
+    s = str(text).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if not s or is_http_url(s):
+        return None
+    if s.lower().startswith("file://"):
+        try:
+            p = urlparse(s)
+            path = unquote(p.path or "")
+            if p.netloc and p.netloc.lower() != "localhost":
+                path = f"//{p.netloc}{path}"
+            elif len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            s = path
+        except ValueError:
+            return None
+    s = os.path.expanduser(s)
+    if os.path.isfile(s):
+        return os.path.normpath(os.path.abspath(s))
+    return None
+
+
+def is_local_file(text: str) -> bool:
+    return extract_local_path(text) is not None

@@ -35,7 +35,7 @@ from ..config import (
 )
 from ..errors import ClipTimestampError, friendly
 from ..jobs import PHASE_CONVERTING, PHASE_DOWNLOADING, SUBS_EMBED, SUBS_NONE, SUBS_SRT, JobOptions
-from ..urls import find_url_in_text, is_http_url
+from ..urls import LOCAL_MEDIA_FILTER, extract_local_path, find_url_in_text, is_http_url, is_local_file
 from ..ytdlp_core import clip_seconds
 from .widgets import Chip, ElidedLabel, FlowLayout, Popover, repolish
 
@@ -43,6 +43,7 @@ COOKIE_BROWSERS = (
     ("No usar", None),
     ("Firefox (recomendado)", "firefox"),
     ("Chrome (ciérralo antes)", "chrome"),
+    ("Chromium", "chromium"),
     ("Edge (ciérralo antes)", "edge"),
     ("Brave", "brave"),
     ("Opera", "opera"),
@@ -134,7 +135,8 @@ class QueueRow(QFrame):
         self.update_from(job)
 
     def update_from(self, job):
-        self.title.setText(job.title or job.url)
+        fallback_title = os.path.basename(job.url) if is_local_file(job.url) else job.url
+        self.title.setText(job.title or fallback_title)
         trim = ""
         if job.start or job.end:
             trim = f"{job.start or '0:00'}–{job.end or 'fin'}"
@@ -215,6 +217,7 @@ class AdvancedView(QWidget):
         self._default_dirs = {}
         self._folder = ""
         self._folder_custom = False
+        self._last_local_dir = ""
         self._rows = {}
         self._build_ui()
 
@@ -229,19 +232,25 @@ class AdvancedView(QWidget):
         top.setSpacing(10)
         root.addLayout(top)
 
-        # Enlace + acción principal
+        # Enlace o archivo local + acción principal
         url_row = QHBoxLayout()
         url_row.setSpacing(8)
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("Pega el enlace (video o lista de reproducción)")
-        self.url_edit.setAccessibleName("Enlace")
+        self.url_edit.setPlaceholderText("Pega un enlace (video o playlist) o elige un archivo local")
+        self.url_edit.setAccessibleName("Enlace o archivo local")
         self.url_edit.setClearButtonEnabled(True)
+        self.url_edit.textChanged.connect(self._update_start_button_label)
         self.url_edit.returnPressed.connect(self._on_start)
         url_row.addWidget(self.url_edit, 1)
         paste = QPushButton("Pegar")
         paste.setObjectName("secondary")
         paste.clicked.connect(self._do_paste)
         url_row.addWidget(paste)
+        self.file_btn = QPushButton("Archivo…")
+        self.file_btn.setObjectName("secondary")
+        self.file_btn.setToolTip("Elige un video o audio de tu computadora para convertirlo")
+        self.file_btn.clicked.connect(self._choose_local_file)
+        url_row.addWidget(self.file_btn)
         self.start_btn = QPushButton("Descargar")
         self.start_btn.setToolTip("Ctrl+Enter")
         self.start_btn.clicked.connect(self._on_start)
@@ -508,7 +517,15 @@ class AdvancedView(QWidget):
     def set_busy(self, busy: bool):
         """Con un trabajo en curso se puede seguir agregando a la cola."""
         self._is_busy = busy
-        self.start_btn.setText("Añadir a la cola" if busy else "Descargar")
+        self._update_start_button_label()
+
+    def _update_start_button_label(self, *_):
+        if self._is_busy:
+            self.start_btn.setText("Añadir a la cola")
+        elif is_local_file(self.url_edit.text()):
+            self.start_btn.setText("Convertir")
+        else:
+            self.start_btn.setText("Descargar")
 
     def set_queue(self, jobs):
         """Reconstruye la lista (cuando entra o sale un trabajo)."""
@@ -623,15 +640,25 @@ class AdvancedView(QWidget):
             self.url_edit.setText(url)
         self.url_edit.setFocus()
 
+    def _choose_local_file(self):
+        start_dir = self._last_local_dir or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Elegir video o audio", start_dir, LOCAL_MEDIA_FILTER)
+        if path:
+            norm = os.path.normpath(path)
+            self._last_local_dir = os.path.dirname(norm)
+            self.url_edit.setText(norm)
+            self.url_edit.setFocus()
+
     def _on_start(self):
         url = self.url_edit.text().strip()
         preset = self.current_preset()
         if not url:
-            self.url_edit.setPlaceholderText("Primero pega un enlace aquí")
+            self.url_edit.setPlaceholderText("Primero pega un enlace o elige un archivo local")
             self.url_edit.setFocus()
             return
-        if not is_http_url(url):
-            self.append_log("⚠️ Esa URL no se ve válida: debe empezar con http:// o https://")
+        local_path = extract_local_path(url)
+        if not local_path and not is_http_url(url):
+            self.append_log("⚠️ Eso no parece una URL válida (http:// o https://) ni un archivo local existente.")
             self.tabs.setCurrentIndex(1)
             return
         if not self._folder:
@@ -659,7 +686,7 @@ class AdvancedView(QWidget):
                 self.tabs.setCurrentIndex(1)
                 self.trim_chip.popover.open_below(self.trim_chip)
                 return
-        self.request_start.emit(url, preset, self._folder, start_txt, end_txt)
+        self.request_start.emit(local_path or url, preset, self._folder, start_txt, end_txt)
         self.tabs.setCurrentIndex(0)
 
     # ---------- Arrastrar y soltar ----------
@@ -669,9 +696,20 @@ class AdvancedView(QWidget):
 
     def dropEvent(self, e):
         md = e.mimeData()
+        if md.hasUrls() and md.urls():
+            first = md.urls()[0]
+            if first.isLocalFile():
+                local = first.toLocalFile()
+                if local and os.path.isfile(local):
+                    self.url_edit.setText(os.path.normpath(local))
+                    return
         text = md.text() if md.hasText() else ""
         if not text and md.hasUrls() and md.urls():
             text = md.urls()[0].toString()
+        local_path = extract_local_path(text)
+        if local_path:
+            self.url_edit.setText(local_path)
+            return
         url = find_url_in_text(text) or text
         if url:
             self.url_edit.setText(url.strip())

@@ -40,6 +40,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed ^
   --splash assets\splash.png ^
   --version-file build\version_info.txt ^
   --add-data "assets\icono.ico;assets" ^
+  --add-data "assets\icono.png;assets" ^
   --add-data "assets\splash.png;assets" ^
   --exclude-module PySide6.QtQml ^
   --exclude-module PySide6.QtQuick ^

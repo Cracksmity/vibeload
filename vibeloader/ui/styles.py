@@ -49,8 +49,8 @@ THEMES = {
     },
 }
 
-FONT_STACK = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif'
-MONO_STACK = '"Cascadia Mono", Consolas, monospace'
+FONT_STACK = '"Segoe UI Variable Text", "Segoe UI", "Ubuntu", "Noto Sans", "DejaVu Sans", system-ui, sans-serif'
+MONO_STACK = '"Cascadia Mono", Consolas, "Ubuntu Mono", "DejaVu Sans Mono", monospace'
 
 
 def build_stylesheet(theme_name: str) -> str:
@@ -208,7 +208,10 @@ def build_stylesheet(theme_name: str) -> str:
         QFrame#Preview {{ background-color: {t['surface']}; border: 1px solid {t['line']}; border-radius: 12px; }}
         QFrame#Preview[state="empty"] {{ background-color: transparent; border: 1px dashed {t['line_strong']}; }}
         QFrame#Preview QLabel {{ background: transparent; }}
-        QLabel#Thumb {{ background-color: {t['surface_2']}; border-radius: 7px; }}
+        QLabel#Thumb {{
+            background-color: {t['surface_2']}; border-radius: 7px;
+            color: {t['accent_soft']}; font-size: 28px;
+        }}
         QPushButton#choicePrimary, QPushButton#choiceAlt {{
             border-radius: 12px; min-height: 80px; padding: 0px; text-align: left;
         }}
@@ -222,7 +225,7 @@ def build_stylesheet(theme_name: str) -> str:
         QWidget#SimpleView QLabel#ChoiceTitle {{ font-size: 19px; font-weight: 700; }}
         QWidget#SimpleView QLabel#ChoiceSub {{ font-size: 14px; }}
         QWidget#SimpleView QLabel#ChoiceIcon {{
-            font-family: "Segoe UI Symbol", {FONT_STACK}; font-size: 18px; border-radius: 10px;
+            font-family: "Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans", {FONT_STACK}; font-size: 18px; border-radius: 10px;
             min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;
         }}
         QPushButton#choicePrimary QLabel#ChoiceIcon {{ background-color: rgba(255, 255, 255, 40); }}

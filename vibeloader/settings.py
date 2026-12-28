@@ -1,5 +1,7 @@
 """Persistencia en QSettings: carpetas por formato."""
 import os
+import re
+import sys
 
 from .config import (
     PRESET_CAR,
@@ -12,12 +14,55 @@ from .config import (
     SETTINGS_KEYS,
 )
 
+_XDG_DIR_RE = re.compile(r'^\s*(XDG_[A-Z_]+_DIR)\s*=\s*"([^"]+)"\s*$')
+
+
+def _xdg_user_dir(home: str, key: str) -> str | None:
+    """Lee ~/.config/user-dirs.dirs (Linux Mint/Ubuntu en español usa Vídeos y Música)."""
+    if sys.platform == "win32":
+        return None
+    cfg_base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    cfg_file = os.path.join(cfg_base, "user-dirs.dirs")
+    try:
+        with open(cfg_file, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = _XDG_DIR_RE.match(line)
+                if not m or m.group(1) != key:
+                    continue
+                raw = m.group(2).replace("$HOME", home)
+                path = os.path.normpath(os.path.expandvars(raw))
+                if os.path.isdir(path):
+                    return path
+    except OSError:
+        return None
+    return None
+
+
+def _first_existing_dir(candidates) -> str | None:
+    for p in candidates:
+        if p and os.path.isdir(p):
+            return p
+    return None
+
+
 def suggested_default_dirs():
     home = os.path.expanduser("~")
-    videos = os.path.join(home, "Videos")
-    base = videos if os.path.isdir(videos) else home
-    music = os.path.join(home, "Music")
-    music_dir = music if os.path.isdir(music) else base
+    videos = _first_existing_dir(
+        (
+            _xdg_user_dir(home, "XDG_VIDEOS_DIR"),
+            os.path.join(home, "Videos"),
+            os.path.join(home, "Vídeos"),
+        )
+    )
+    base = videos or home
+    music = _first_existing_dir(
+        (
+            _xdg_user_dir(home, "XDG_MUSIC_DIR"),
+            os.path.join(home, "Music"),
+            os.path.join(home, "Música"),
+        )
+    )
+    music_dir = music or base
     return {
         PRESET_WHATSAPP: os.path.join(base, "VibeLoader", "WhatsApp"),
         PRESET_MAX: os.path.join(base, "VibeLoader", "HD"),

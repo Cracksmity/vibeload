@@ -4,7 +4,9 @@ import sys
 
 SETTINGS_ORG = "VibeLoader"
 SETTINGS_APP = "VibeLoader"
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.2.0"
+GITHUB_REPO = "Cracksmity/vibeload"
+ICON_PNG_PATH = "assets/icono.png"
 
 # Cabeceras tipo navegador (YouTube / CDNs suelen bloquear User-Agent genérico de Python)
 BROWSER_UA = (

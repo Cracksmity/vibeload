@@ -6,11 +6,13 @@ nada se mueve debajo del cursor.
 """
 import html
 import os
+import re
 import threading
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,7 +31,7 @@ from PySide6.QtWidgets import (
 from ..config import PRESET_MAX, PRESET_MP3, SIMPLE_EXTRA_PRESETS, preset_label
 from ..jobs import PHASE_CONVERTING, PHASE_DONE, PHASE_DOWNLOADING
 from ..thumbnails import fetch_thumbnail_bytes
-from ..urls import find_url_in_text, is_http_url, looks_like_supported_url
+from ..urls import LOCAL_MEDIA_FILTER, extract_local_path, find_url_in_text, is_http_url, looks_like_supported_url
 from ..utils import format_duration
 from .widgets import ElidedLabel, repolish
 from .win_integration import reveal_file_in_explorer
@@ -50,7 +52,7 @@ def image_from_bytes(data: bytes) -> QImage | None:
 
 def short_folder(path: str, parts: int = 2) -> str:
     """'C:\\Users\\Ana\\Videos\\VibeLoader\\HD' -> 'VibeLoader › HD'."""
-    bits = [b for b in os.path.normpath(path or "").split(os.sep) if b and not b.endswith(":")]
+    bits = [b for b in re.split(r"[/\\]+", path or "") if b and not b.endswith(":")]
     return " › ".join(bits[-parts:]) if bits else path
 
 
@@ -86,12 +88,18 @@ class ChoiceButton(QPushButton):
         t.setObjectName("ChoiceTitle")
         s = QLabel(sub)
         s.setObjectName("ChoiceSub")
+        self._title_label = t
+        self._sub_label = s
         col.addWidget(t)
         col.addWidget(s)
         col.addStretch()
         lay.addLayout(col, 1)
         for w in (ic, t, s):
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_subtitle(self, text: str):
+        self._sub_label.setText(text)
+        self.setAccessibleName(f"{self._title_label.text()}, {text}")
 
 
 class SimpleView(QWidget):
@@ -111,6 +119,8 @@ class SimpleView(QWidget):
         self._last_url = ""
         self._autopasted = ""
         self._last_result_path = None
+        self._last_local_dir = ""
+        self._local_has_video = None
         self._is_busy = False
         self._queue_count = 0
         self._eta = None
@@ -139,13 +149,13 @@ class SimpleView(QWidget):
         body.setSpacing(12)
         root.addLayout(body, 1)
 
-        # Enlace
+        # Enlace o archivo local
         url_row = QHBoxLayout()
         url_row.setSpacing(10)
         self.url_edit = QLineEdit()
         self.url_edit.setObjectName("bigUrl")
-        self.url_edit.setPlaceholderText("Pega el enlace del video")
-        self.url_edit.setAccessibleName("Enlace del video")
+        self.url_edit.setPlaceholderText("Pega un enlace o elige un archivo de tu PC")
+        self.url_edit.setAccessibleName("Enlace del video o archivo local")
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.textChanged.connect(self._on_url_changed)
         self.url_edit.returnPressed.connect(lambda: self._start(self.last_preset))
@@ -156,6 +166,12 @@ class SimpleView(QWidget):
         self.paste_btn.setToolTip("Pega el enlace que copiaste (Ctrl+V)")
         self.paste_btn.clicked.connect(self._do_paste)
         url_row.addWidget(self.paste_btn)
+        self.file_btn = QPushButton("Archivo…")
+        self.file_btn.setObjectName("secondary")
+        self.file_btn.setMinimumHeight(52)
+        self.file_btn.setToolTip("Elige un video o audio de tu computadora para convertirlo")
+        self.file_btn.clicked.connect(self._choose_local_file)
+        url_row.addWidget(self.file_btn)
         body.addLayout(url_row)
 
         # Línea de ayuda (altura fija: avisos de auto-pegado o validación)
@@ -171,7 +187,7 @@ class SimpleView(QWidget):
         self.preview.setObjectName("Preview")
         self.preview.setFixedHeight(THUMB_H + 22)
         self.preview_pages = QStackedLayout(self.preview)
-        self.preview_empty = QLabel("La vista previa del video aparece aquí")
+        self.preview_empty = QLabel("La vista previa del video o archivo aparece aquí")
         self.preview_empty.setObjectName("Dim")
         self.preview_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_pages.addWidget(self.preview_empty)
@@ -474,6 +490,11 @@ class SimpleView(QWidget):
             if d:
                 meta.append(d)
         self.preview_meta.setText(" · ".join(meta))
+        if data.get("is_local"):
+            has_video = bool(data.get("has_video", False))
+            self._local_has_video = has_video
+            self.thumb.setText("▶" if has_video else "♪")
+            return
         urls = data.get("thumbnail_urls") or []
         if not urls and data.get("thumbnail"):
             urls = [data["thumbnail"]]
@@ -513,6 +534,14 @@ class SimpleView(QWidget):
     def _restore_idle_text(self):
         self.idle_text.setText(self._folder_text)
 
+    def _set_choice_mode(self, local: bool):
+        if local:
+            self.btn_video.set_subtitle("Convertir a MP4")
+            self.btn_audio.set_subtitle("Pasar a MP3")
+        else:
+            self.btn_video.set_subtitle("Mejor calidad")
+            self.btn_audio.set_subtitle("MP3")
+
     def _on_url_changed(self, text: str):
         url = text.strip()
         if url != self._autopasted:
@@ -520,7 +549,19 @@ class SimpleView(QWidget):
         if self.pages.currentIndex() in (2, 3):
             self._show_idle()
         self.thumb.clear()
-        if is_http_url(url):
+        self.thumb.setText("")
+        self._local_has_video = None
+        local_path = extract_local_path(url)
+        if local_path:
+            self._fetch_timer.stop()
+            self._set_choice_mode(local=True)
+            self._last_url = local_path
+            self.preview_title.setText(os.path.basename(local_path))
+            self.preview_meta.setText("Leyendo archivo…")
+            self._set_preview_state("loading")
+            self._trigger_fetch()
+        elif is_http_url(url):
+            self._set_choice_mode(local=False)
             self._last_url = url
             self.preview_title.setText("Buscando el video…")
             self.preview_meta.setText("")
@@ -528,6 +569,7 @@ class SimpleView(QWidget):
             self._fetch_timer.start()
         else:
             self._fetch_timer.stop()
+            self._set_choice_mode(local=False)
             self._last_url = ""
             self._token += 1  # descarta respuestas pendientes
             self._set_preview_state("empty")
@@ -578,14 +620,32 @@ class SimpleView(QWidget):
             self.url_edit.setText(url)
         self.url_edit.setFocus()
 
+    def _choose_local_file(self):
+        start_dir = self._last_local_dir or os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(self, "Elegir video o audio", start_dir, LOCAL_MEDIA_FILTER)
+        if path:
+            norm = os.path.normpath(path)
+            self._last_local_dir = os.path.dirname(norm)
+            self.url_edit.setText(norm)
+            self.url_edit.setFocus()
+
     def _start(self, preset: str):
         url = self.url_edit.text().strip()
         if not url:
-            self._set_hint("Primero pega el enlace del video.", error=True)
+            self._set_hint("Primero pega un enlace o elige un archivo con «Archivo…».", error=True)
             self.url_edit.setFocus()
             return
+        local_path = extract_local_path(url)
+        if local_path:
+            if preset != PRESET_MP3 and self._local_has_video is False:
+                self._set_hint("Ese archivo es solo audio. Pulsa «Solo audio» para pasarlo a MP3.", error=True)
+                return
+            self.last_preset = preset
+            self._set_hint("")
+            self.request_start.emit(local_path, preset)
+            return
         if not is_http_url(url):
-            self._set_hint("Eso no parece un enlace. Cópialo desde el botón Compartir del video.", error=True)
+            self._set_hint("Eso no parece un enlace ni un archivo válido. Pega el enlace o usa «Archivo…».", error=True)
             self.url_edit.setFocus()
             return
         self.last_preset = preset
@@ -627,9 +687,20 @@ class SimpleView(QWidget):
     def dropEvent(self, e):
         self._set_drop_highlight(False)
         md = e.mimeData()
+        if md.hasUrls() and md.urls():
+            first = md.urls()[0]
+            if first.isLocalFile():
+                local = first.toLocalFile()
+                if local and os.path.isfile(local):
+                    self.url_edit.setText(os.path.normpath(local))
+                    return
         text = md.text() if md.hasText() else ""
         if not text and md.hasUrls() and md.urls():
             text = md.urls()[0].toString()
+        local_path = extract_local_path(text)
+        if local_path:
+            self.url_edit.setText(local_path)
+            return
         url = find_url_in_text(text) or text
         if url:
             self.url_edit.setText(url.strip())

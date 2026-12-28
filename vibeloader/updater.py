@@ -13,14 +13,16 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import sys
+import tarfile
 import time
 import urllib.request
 import zipfile
 
-from .config import BROWSER_UA, is_frozen
+from .config import APP_VERSION, BROWSER_UA, GITHUB_REPO, is_frozen
 from .tools import app_data_dir
 
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
@@ -29,6 +31,8 @@ PYPI_VERSION_URL = "https://pypi.org/pypi/{name}/{version}/json"
 MAX_JSON_BYTES = 5 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 1 * 1024 * 1024
 MAX_WHEEL_BYTES = 50 * 1024 * 1024
+MAX_FFMPEG_BYTES = 400 * 1024 * 1024
+MAX_APP_ARCHIVE_BYTES = 300 * 1024 * 1024
 
 
 def overlay_dir() -> str:
@@ -286,98 +290,445 @@ def should_check_now(last_check: float, interval_hours: float = 24) -> bool:
 
 
 # ------------------------------------------------------------
-# ffmpeg bajo demanda (builds de BtbN en GitHub)
+# ffmpeg bajo demanda y actualización por versiones estables (BtbN)
 # ------------------------------------------------------------
 
 FFMPEG_RELEASE_API = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest"
-_FFMPEG_ZIP_RE = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-win64-gpl-\d+\.\d+\.zip$")
+_FFMPEG_WIN_RE = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-win64-gpl-\d+\.\d+\.zip$")
+_FFMPEG_LINUX64_RE = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-linux64-gpl-\d+\.\d+\.tar\.xz$")
+_FFMPEG_LINUXARM64_RE = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-linuxarm64-gpl-\d+\.\d+\.tar\.xz$")
+_FFMPEG_STABLE_NAME_RE = re.compile(r"ffmpeg-n(\d+)\.(\d+)-latest-")
+_FFMPEG_VER_LINE_RE = re.compile(r"ffmpeg\s+version\s+n?(\d+)\.(\d+)(?:\.\d+)?(?:[-.\s]|$)")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
-def pick_ffmpeg_asset(assets: list) -> dict:
-    """La versión estable más nueva (gpl: trae libx264, libx265, NVENC, QSV y AMF)."""
+def parse_sha256sums(body: str) -> dict[str, str]:
+    """Parsea archivos checksums.sha256 / SHA256SUMS.txt → {nombre: sha256_hex}."""
+    out = {}
+    for line in (body or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and _SHA256_HEX_RE.match(parts[0]):
+            name = parts[1].strip().lstrip("*").rsplit("/", 1)[-1]
+            out[name] = parts[0].lower()
+    return out
+
+
+def ffmpeg_asset_stable_version(name: str) -> tuple[int, int] | None:
+    """'ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz' → (7, 1); 'master' → None."""
+    m = _FFMPEG_STABLE_NAME_RE.match(name or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def parse_ffmpeg_version_output(first_line: str) -> tuple[int, int] | None:
+    """Extrae (major, minor) de `ffmpeg -version` si es release estable (no master N-...)."""
+    m = _FFMPEG_VER_LINE_RE.search(first_line or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def ffmpeg_marker_path(dest_bin: str) -> str:
+    return os.path.join(os.path.dirname(dest_bin), "VIBELOADER_FFMPEG.json")
+
+
+def read_ffmpeg_info(dest_bin: str) -> dict:
+    try:
+        with open(ffmpeg_marker_path(dest_bin), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _linux_ffmpeg_arch(arch: str | None = None) -> str:
+    m = (arch or platform.machine() or "").lower()
+    return "linuxarm64" if m in ("aarch64", "arm64") else "linux64"
+
+
+def pick_ffmpeg_asset(assets: list, platform_name: str | None = None, arch: str | None = None) -> dict:
+    """La versión estable más nueva (gpl: trae libx264, libx265 y aceleración por GPU)."""
+    plat = platform_name or sys.platform
+    if plat == "win32":
+        pattern = _FFMPEG_WIN_RE
+        fallback = "ffmpeg-master-latest-win64-gpl.zip"
+        label = "Windows"
+    else:
+        target = _linux_ffmpeg_arch(arch)
+        pattern = _FFMPEG_LINUXARM64_RE if target == "linuxarm64" else _FFMPEG_LINUX64_RE
+        fallback = f"ffmpeg-master-latest-{target}-gpl.tar.xz"
+        label = f"Linux ({target})"
+
     best, best_v = None, (-1, -1)
     for a in assets:
-        m = _FFMPEG_ZIP_RE.match(a.get("name", ""))
+        m = pattern.match(a.get("name", ""))
         if m:
             v = (int(m.group(1)), int(m.group(2)))
             if v > best_v:
                 best, best_v = a, v
     if best is None:
         for a in assets:
-            if a.get("name") == "ffmpeg-master-latest-win64-gpl.zip":
+            if a.get("name") == fallback:
                 return a
-        raise RuntimeError("No se encontró un ffmpeg para Windows en la última versión de BtbN.")
+        raise RuntimeError(f"No se encontró un ffmpeg para {label} en la última versión de BtbN.")
     return best
 
 
-def ffmpeg_release_info() -> tuple:
-    """(asset del zip, sha256 esperado) de la última versión publicada."""
+def ffmpeg_release_info(platform_name: str | None = None, arch: str | None = None) -> tuple:
+    """(asset del archivo, sha256 esperado) de la última versión publicada."""
     rel = _get_json(FFMPEG_RELEASE_API)
     assets = rel.get("assets") or []
-    asset = pick_ffmpeg_asset(assets)
+    asset = pick_ffmpeg_asset(assets, platform_name=platform_name, arch=arch)
     sums = next((a for a in assets if a.get("name") == "checksums.sha256"), None)
     expected = None
     if sums:
         req = urllib.request.Request(sums["browser_download_url"], headers={"User-Agent": BROWSER_UA})
         with urllib.request.urlopen(req, timeout=30) as r:
             body = _read_bounded(r, MAX_CHECKSUM_BYTES, "checksums").decode("utf-8", "replace")
-            for line in body.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[1].lstrip("*") == asset["name"]:
-                    expected = parts[0].lower()
+            expected = parse_sha256sums(body).get(asset["name"])
     if not expected:
         raise RuntimeError("No se pudo obtener la suma SHA-256 de ffmpeg; se cancela por seguridad.")
     return asset, expected
 
 
+def _download_file_verified(
+    url: str,
+    dest_part: str,
+    expected_sha256: str,
+    *,
+    total: int = 0,
+    max_bytes: int = MAX_FFMPEG_BYTES,
+    progress=None,
+    is_cancelled=lambda: False,
+    cancel_msg: str = "Descarga cancelada.",
+    label: str = "archivo",
+):
+    if not str(url).startswith("https://"):
+        raise RuntimeError(f"URL de descarga de {label} inválida.")
+    h = hashlib.sha256()
+    done = 0
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest_part, "wb") as f:
+        while True:
+            if is_cancelled():
+                raise InterruptedError(cancel_msg)
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            done += len(chunk)
+            if done > max_bytes:
+                raise RuntimeError(f"La descarga de {label} excede el tamaño máximo permitido.")
+            f.write(chunk)
+            h.update(chunk)
+            if progress:
+                progress(done, total)
+    if h.hexdigest() != expected_sha256.lower():
+        raise RuntimeError(f"El archivo de {label} descargado no coincide con su SHA-256; se descarta.")
+
+
+def _extract_ffmpeg_zip(archive_path: str, dest_bin: str, staged: list) -> tuple[str, str]:
+    wanted = {"ffmpeg.exe", "ffprobe.exe"}
+    with zipfile.ZipFile(archive_path) as z:
+        for zi in z.infolist():
+            if zi.is_dir():
+                continue
+            if ((zi.external_attr >> 16) & 0o170000) == 0o120000:
+                continue
+            member = zi.filename.replace("\\", "/")
+            name = member.rsplit("/", 1)[-1]
+            if name in wanted and "/bin/" in member:
+                dst_new = os.path.join(dest_bin, name + ".new")
+                staged.append(dst_new)
+                with z.open(zi) as src, open(dst_new, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                wanted.discard(name)
+    if wanted:
+        raise RuntimeError("El zip de ffmpeg no trae " + ", ".join(sorted(wanted)))
+    return ("ffmpeg.exe", "ffprobe.exe")
+
+
+def _extract_ffmpeg_tar(archive_path: str, dest_bin: str, staged: list) -> tuple[str, str]:
+    wanted = {"ffmpeg", "ffprobe"}
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            norm = member.name.replace("\\", "/")
+            name = norm.rsplit("/", 1)[-1]
+            if name in wanted and "/bin/" in norm:
+                dst_new = os.path.join(dest_bin, name + ".new")
+                staged.append(dst_new)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, open(dst_new, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                try:
+                    os.chmod(dst_new, 0o755)
+                except OSError:
+                    pass
+                wanted.discard(name)
+    if wanted:
+        raise RuntimeError("El archivo de ffmpeg no trae " + ", ".join(sorted(wanted)))
+    return ("ffmpeg", "ffprobe")
+
+
 def install_ffmpeg(dest_bin: str, progress=None, is_cancelled=lambda: False, asset_info=None) -> str:
-    """Descarga el zip, verifica SHA-256 y extrae ffmpeg.exe y ffprobe.exe en dest_bin."""
+    """Descarga el paquete de ffmpeg (zip en Windows, tar.xz en Linux), verifica SHA-256 e instala los binarios."""
     asset, expected = asset_info or ffmpeg_release_info()
     total = int(asset.get("size") or 0)
     os.makedirs(os.path.dirname(dest_bin), exist_ok=True)
-    tmp_zip = os.path.join(os.path.dirname(dest_bin), "ffmpeg_download.zip.part")
+    tmp_archive = os.path.join(os.path.dirname(dest_bin), "ffmpeg_download.part")
     staged = []
-    h = hashlib.sha256()
-    done = 0
     try:
-        url = asset["browser_download_url"]
-        if not str(url).startswith("https://"):
-            raise RuntimeError("URL de descarga de ffmpeg inválida.")
-        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp_zip, "wb") as f:
-            while True:
-                if is_cancelled():
-                    raise InterruptedError("Descarga de ffmpeg cancelada.")
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-        if h.hexdigest() != expected:
-            raise RuntimeError("El archivo de ffmpeg descargado no coincide con su SHA-256; se descarta.")
+        _download_file_verified(
+            asset["browser_download_url"],
+            tmp_archive,
+            expected,
+            total=total,
+            max_bytes=MAX_FFMPEG_BYTES,
+            progress=progress,
+            is_cancelled=is_cancelled,
+            cancel_msg="Descarga de ffmpeg cancelada.",
+            label="ffmpeg",
+        )
         os.makedirs(dest_bin, exist_ok=True)
-        wanted = {"ffmpeg.exe", "ffprobe.exe"}
-        with zipfile.ZipFile(tmp_zip) as z:
-            for member in z.namelist():
-                name = member.rsplit("/", 1)[-1]
-                if name in wanted and "/bin/" in member:
-                    dst_new = os.path.join(dest_bin, name + ".new")
-                    staged.append(dst_new)
-                    with z.open(member) as src, open(dst_new, "wb") as out:
-                        shutil.copyfileobj(src, out)
-                    wanted.discard(name)
-        if wanted:
-            raise RuntimeError("El zip de ffmpeg no trae " + ", ".join(sorted(wanted)))
-        for name in ("ffmpeg.exe", "ffprobe.exe"):
+        asset_name = str(asset.get("name") or "")
+        if asset_name.endswith(".zip"):
+            bins = _extract_ffmpeg_zip(tmp_archive, dest_bin, staged)
+        else:
+            bins = _extract_ffmpeg_tar(tmp_archive, dest_bin, staged)
+        for name in bins:
             os.replace(os.path.join(dest_bin, name + ".new"), os.path.join(dest_bin, name))
-        return asset["name"]
+        stable = ffmpeg_asset_stable_version(asset_name)
+        meta = {
+            "asset": asset_name,
+            "stable_version": f"{stable[0]}.{stable[1]}" if stable else None,
+            "sha256": expected.lower(),
+            "installed": time.time(),
+        }
+        try:
+            with open(ffmpeg_marker_path(dest_bin), "w", encoding="utf-8") as f:
+                json.dump(meta, f)
+        except OSError:
+            pass
+        return asset_name
     finally:
-        for p in [tmp_zip, *staged]:
+        for p in [tmp_archive, *staged]:
             try:
                 if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def installed_ffmpeg_stable_version(dest_bin: str, version_line: str = "") -> tuple[int, int] | None:
+    info = read_ffmpeg_info(dest_bin)
+    sv = info.get("stable_version")
+    if sv:
+        nums = parse_version(str(sv))
+        if len(nums) >= 2:
+            return (nums[0], nums[1])
+    return parse_ffmpeg_version_output(version_line)
+
+
+def check_and_update_ffmpeg_stable(
+    dest_bin: str,
+    *,
+    current_version_line: str = "",
+    progress=None,
+    is_cancelled=lambda: False,
+    logger=print,
+    asset_info=None,
+) -> str | None:
+    """Actualiza ffmpeg solo cuando sale una versión estable nueva (p. ej. n7.1 → n8.0).
+
+    Devuelve 'X.Y' si instaló una nueva versión estable, o None si ya estaba al día.
+    """
+    asset, expected = asset_info or ffmpeg_release_info()
+    remote_ver = ffmpeg_asset_stable_version(asset.get("name", ""))
+    if remote_ver is None:
+        logger("ℹ️ No hay versión estable de ffmpeg listada; se omite la actualización automática.")
+        return None
+    local_ver = installed_ffmpeg_stable_version(dest_bin, current_version_line)
+    if local_ver is not None and remote_ver <= local_ver:
+        logger(f"✅ ffmpeg está en la última versión estable ({local_ver[0]}.{local_ver[1]}).")
+        return None
+    ver_str = f"{remote_ver[0]}.{remote_ver[1]}"
+    logger(f"⬇️ Hay una nueva versión estable de ffmpeg ({ver_str}); descargando…")
+    install_ffmpeg(dest_bin, progress=progress, is_cancelled=is_cancelled, asset_info=(asset, expected))
+    logger(f"✅ ffmpeg actualizado a la versión estable {ver_str}.")
+    return ver_str
+
+
+# ------------------------------------------------------------
+# Auto-actualizador de VibeLoader vía GitHub Releases
+# ------------------------------------------------------------
+
+APP_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+
+def app_install_dir() -> str | None:
+    """Carpeta donde vive el binario congelado actual (None en modo desarrollo)."""
+    if not is_frozen():
+        return None
+    return os.path.dirname(os.path.realpath(sys.executable))
+
+
+def app_can_self_update() -> bool:
+    """True si VibeLoader corre congelado en Linux dentro de una carpeta escribible por el usuario."""
+    if not sys.platform.startswith("linux") or not is_frozen():
+        return False
+    d = app_install_dir()
+    if not d or not os.path.isdir(d):
+        return False
+    return os.access(os.path.dirname(d), os.W_OK)
+
+
+def _pick_app_asset(assets: list, platform_name: str, arch: str | None = None) -> dict | None:
+    if platform_name.startswith("linux"):
+        m = (arch or platform.machine() or "").lower()
+        target = "aarch64" if m in ("aarch64", "arm64") else "x86_64"
+        expected_name = f"VibeLoader-linux-{target}.tar.gz"
+        return next((a for a in assets if a.get("name") == expected_name), None)
+    if platform_name == "win32":
+        for a in assets:
+            name = a.get("name", "")
+            if name.startswith("VibeLoader-Setup-") and name.endswith(".exe"):
+                return a
+    return None
+
+
+def check_app_update(
+    current_version: str = APP_VERSION,
+    *,
+    platform_name: str | None = None,
+    arch: str | None = None,
+    release_data: dict | None = None,
+) -> dict | None:
+    """Consulta GitHub Releases y devuelve info de actualización si hay una versión más nueva."""
+    rel = release_data if release_data is not None else _get_json(APP_RELEASE_API)
+    tag = str(rel.get("tag_name") or "").strip()
+    version = tag.lstrip("vV")
+    if not version or parse_version(version) <= parse_version(current_version):
+        return None
+    plat = platform_name or sys.platform
+    assets = rel.get("assets") or []
+    asset = _pick_app_asset(assets, plat, arch=arch)
+    expected_sha = None
+    if asset is not None:
+        sums = next((a for a in assets if a.get("name") == "SHA256SUMS.txt"), None)
+        if sums and sums.get("browser_download_url"):
+            req = urllib.request.Request(sums["browser_download_url"], headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = _read_bounded(r, MAX_CHECKSUM_BYTES, "SHA256SUMS").decode("utf-8", "replace")
+                expected_sha = parse_sha256sums(body).get(asset["name"])
+    return {
+        "version": version,
+        "tag": tag,
+        "asset": asset,
+        "sha256": expected_sha,
+        "html_url": str(rel.get("html_url") or ""),
+    }
+
+
+def _extract_tar_safely(archive_path: str, dest: str):
+    """Extrae un .tar.gz validando rutas y permitiendo solo enlaces simbólicos relativos dentro de dest."""
+    dest_real = os.path.realpath(dest)
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            norm = member.name.replace("\\", "/")
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                raise RuntimeError(f"Ruta inválida dentro del paquete: {member.name}")
+            parts = [p for p in norm.split("/") if p and p != "."]
+            if not parts:
+                continue
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Ruta inválida dentro del paquete: {member.name}")
+            target = os.path.realpath(os.path.join(dest_real, *parts))
+            if os.path.commonpath([dest_real, target]) != dest_real:
+                raise RuntimeError(f"Ruta fuera de destino dentro del paquete: {member.name}")
+
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+            elif member.isfile():
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                try:
+                    os.chmod(target, 0o755 if (member.mode & 0o111) else 0o644)
+                except OSError:
+                    pass
+            elif member.issym():
+                link = member.linkname
+                if not link or link.startswith("/") or re.match(r"^[A-Za-z]:", link):
+                    raise RuntimeError(f"Enlace simbólico absoluto rechazado: {member.name} -> {link}")
+                resolved = os.path.realpath(os.path.join(os.path.dirname(target), link))
+                if os.path.commonpath([dest_real, resolved]) != dest_real:
+                    raise RuntimeError(f"Enlace simbólico fuera de destino: {member.name} -> {link}")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if os.path.lexists(target):
+                    os.remove(target)
+                os.symlink(link, target)
+            else:
+                raise RuntimeError(f"Tipo de entrada no soportado en el paquete: {member.name}")
+
+
+def install_linux_app_update(
+    update_info: dict,
+    install_dir: str,
+    *,
+    progress=None,
+    is_cancelled=lambda: False,
+) -> str:
+    """Descarga el .tar.gz de Linux, verifica SHA-256 y reemplaza install_dir atómicamente."""
+    asset = update_info.get("asset")
+    expected = update_info.get("sha256")
+    if not asset or not asset.get("browser_download_url"):
+        raise RuntimeError("Esta versión no incluye un paquete para Linux.")
+    if not expected:
+        raise RuntimeError("No se encontró SHA-256 para verificar la actualización; se cancela por seguridad.")
+
+    install_dir = os.path.abspath(install_dir)
+    parent = os.path.dirname(install_dir)
+    os.makedirs(parent, exist_ok=True)
+    stamp = f"{os.getpid()}.{int(time.time() * 1000)}"
+    tmp_archive = os.path.join(parent, f".vibeloader_update_{stamp}.tar.gz.part")
+    stage_dir = os.path.join(parent, f".vibeloader_stage_{stamp}")
+
+    try:
+        _download_file_verified(
+            asset["browser_download_url"],
+            tmp_archive,
+            expected,
+            total=int(asset.get("size") or 0),
+            max_bytes=MAX_APP_ARCHIVE_BYTES,
+            progress=progress,
+            is_cancelled=is_cancelled,
+            cancel_msg="Actualización de VibeLoader cancelada.",
+            label="VibeLoader",
+        )
+        os.makedirs(stage_dir, exist_ok=True)
+        _extract_tar_safely(tmp_archive, stage_dir)
+
+        entries = os.listdir(stage_dir)
+        app_root = stage_dir
+        if len(entries) == 1 and os.path.isdir(os.path.join(stage_dir, entries[0])):
+            app_root = os.path.join(stage_dir, entries[0])
+        exe_path = os.path.join(app_root, "VibeLoader")
+        if not os.path.isfile(exe_path):
+            raise RuntimeError("El paquete descargado no contiene el ejecutable VibeLoader.")
+        try:
+            os.chmod(exe_path, 0o755)
+        except OSError:
+            pass
+        _swap_overlay_dir(app_root, install_dir)
+        return str(update_info.get("version") or "")
+    finally:
+        for p in (tmp_archive, stage_dir):
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.exists(p):
                     os.remove(p)
             except OSError:
                 pass
